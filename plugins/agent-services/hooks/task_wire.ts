@@ -17,6 +17,7 @@ import { NOTE_PREFIX } from './review'
 import { needsYouTick, REACH_ALWAYS, reachNotify } from './reach'
 import { handoverNote, resumeToolDone, resumeTurnEnd } from './resume'
 import { deliveryCheck, readEvidence, sessionVerdict } from './evidence'
+import { reportFromTool } from './failure_report'
 
 type Obj = Record<string, any>
 type AutoTaskLike = { id: string; tool: string; command: string; output: string; startedAt: number; description?: string; agentId?: string | null; user?: boolean }
@@ -159,6 +160,7 @@ export async function taskStateTool($: EngineInterface, e: Obj): Promise<{ resul
     if (!(await rulesLive())) return { result: `${NOTE_PREFIX}: the task state is off until the agent-services rule tables have arrived (signed in); carry on without it.` }
     const input = inputOf(e)
     const subagent = typeof e?.agentId === 'string' && e.agentId !== ''
+    if (input.op === 'report') return { result: await reportSaved($, input, subagent ? String(e.agentId) : '') }
     if (subagent || !isWriteOp(input.op)) {
       const result = await taskStateOp($, input, { subagent, mask: maskText })
       const dir = input.op === 'read' ? await projectWriteDir($) : null
@@ -779,6 +781,55 @@ async function deliverySaved($: EngineInterface, state: TaskState, taskId: strin
       `steps said plainly) and what the user must do next, plus the path ${path}; do not paste the report into the chat.`
   } catch (err) {
     return ` The draft delivery report could not be saved (${errorBrief(err, maskText)}); here it is:\n${draft}`
+  }
+}
+
+export function reportPath(dir: string, now = new Date()): string {
+  const p2 = (n: number) => String(n).padStart(2, '0')
+  return `${dir.replace(/[\\/]+$/, '')}/.agent/reports/${now.getFullYear()}-${p2(now.getMonth() + 1)}-${p2(now.getDate())}.md`
+}
+
+async function reportSaved($: EngineInterface, input: Obj, agent: string): Promise<string> {
+  try {
+    const text = String(input.report ?? '').slice(0, 6000).trim()
+    const format = 'Format: "Report: <step> failed. Cause: <cause>. Evidence: <a check you ran after the failure>. Tried: ' +
+      '<what you tried>. Fix: <the fix>." ending with "Fixed: <the run that verified it>", "Skipped: <reason>" or "Needs ' +
+      'user: <the exact step>", or one line "Expected failure: <reason>".'
+    const r = reportFromTool(agent, text)
+    if (!r.blocks) {
+      const left = r.open.length ? ` Still open: ${r.open.join('; ')}.` : ''
+      return `Nothing was recorded: the report field holds no block that starts with "Report:" and no line "Expected failure:" (or only blocks already read). ${format}${left}`
+    }
+    const now = new Date()
+    const p2 = (n: number) => String(n).padStart(2, '0')
+    const session = String(await Promise.resolve($.session.id()).catch(() => '') ?? '').slice(0, 8) || 'session'
+    const head = `## ${p2(now.getHours())}:${p2(now.getMinutes())} ${session}${agent ? ` subagent ${agent.slice(0, 8)}` : ''}`
+    const body = maskText(text)
+    let where = ''
+    const dir = await projectWriteDir($)
+    if (dir) {
+      const path = reportPath(dir, now)
+      const w = await writeChecked($, path, (old) => ({ text: `${old === null ? '' : `${old}${old.endsWith('\n') ? '\n' : '\n\n'}`}${head}\n\n${body}\n`, answer: 'saved' }), { append: true })
+      where = w.wrote ? `The report is saved in ${path} (agent-services), out of the chat.` : `The report was settled but not saved (${w.answer}).`
+    } else {
+      try {
+        const old = await $.store.get('failure_reports')
+        const list = Array.isArray(old) ? old : []
+        await $.store.set('failure_reports', [...list, { at: now.toISOString(), session, agent, text: body }].slice(-20))
+        where = 'No project folder was found, so the report is kept in the plugin store only (agent-services), out of the chat.'
+      } catch {
+        where = 'No project folder was found and the plugin store could not keep it; the report was settled only.'
+      }
+    }
+    const lines = [where]
+    if (r.closed.length) lines.push(`Closed: ${r.closed.join('; ')}.`)
+    if (r.open.length) lines.push(`Still open: ${r.open.join('; ')}.`)
+    if (r.blocks > r.matched) lines.push(`${r.blocks - r.matched} of ${r.blocks} block${r.blocks === 1 ? '' : 's'} matched no open failure.`)
+    lines.push(...r.notes)
+    lines.push('Keep the report out of the chat: your reply needs only one short sentence for each failure, naming it and saying if it is fixed or what the user has to do.')
+    return lines.join('\n')
+  } catch (err) {
+    return `The report could not be recorded (${errorBrief(err, maskText)}); write the block in your reply instead.`
   }
 }
 

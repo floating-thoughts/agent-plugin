@@ -313,7 +313,9 @@ export function noteText(verdicts: McpVerdict[], secrets: readonly string[] = []
       'as an open failure, so the end of your turn is held until you close it with a block that starts with "Report:" ' +
       '(Report: MCP server <name> failed. Cause: <what caused it>. Evidence: <the check you ran>. Fix: <the fix>.) ending with ' +
       '"Fixed: <the retry that connected it>", "Skipped: <reason>" or "Needs user: <the exact step>", or with one ' +
-      'line "Expected failure: <reason>" when the task does not need that server (at most 2 reminders per failure).'
+      'line "Expected failure: <reason>" when the task does not need that server (at most 2 reminders per failure). ' +
+      'Send the block to the agent-services task_state tool with op "report" (saved to a file, not shown in the chat; ' +
+      'where that tool is not available, write it in your reply) and say at most one plain sentence about it in your reply.'
   }
   if (advice.length) {
     text += ` Advice only, nothing to close: these wait for a sign-in that has never connected on this computer: ${each(advice)} ` +

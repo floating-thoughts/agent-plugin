@@ -23,6 +23,8 @@ let handback: string[] = []
 let gapSaid: string[] = []
 let names: Record<string, string> = {}
 let seenBlocks: string[] = []
+let toolTexts: string[] = []
+let toolExpected: Record<string, number> = {}
 
 const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v)
 const fr = (): FR | null => {
@@ -340,60 +342,12 @@ export function reportStop(agent: string, message: string, earlier: readonly str
     const t = f?.texts
     if (!f || !t) return null
     const open = () => entries.filter((x) => x.agent === agent && x.state === 'open')
-    const later = (x: Entry, ok?: boolean, match?: string) =>
-      calls.some((c) => c.agent === agent && c.seq > x.seq && (ok === undefined || c.ok === ok) && (match === undefined || c.match === match || c.alt === match && x.tool === 'background'))
-    const guess = /\b(?:maybe|probably|perhaps|might be|i guess|possibly|likely|seems? to be)\b|\u53ef\u80fd|\u4e5f\u8bb8|\u5927\u6982|\u5e94\u8be5\u662f/i
-    const notes: string[] = []
-    const own = reportBlocks(message)
+    const own = reportBlocks(message).filter((b) => !toolTexts.includes(b.text))
     const ownTexts = own.map((b) => b.text)
     const extra = earlier.flatMap((m) => reportBlocks(m)).filter((b) => !ownTexts.includes(b.text) && !seenBlocks.includes(b.text))
     const blocks = [...extra, ...own]
     seenBlocks = [...seenBlocks, ...blocks.map((b) => b.text)].slice(-50)
-    for (const b of blocks) {
-      const x = matchEntry(open(), b)
-      if (!x) continue
-      if (b.kind === 'expected') {
-        if (b.text.replace(/^[^:\uff1a\-]*[:\uff1a\-]/, '').trim()) x.state = 'expected'
-        continue
-      }
-      const s = { step: x.step }
-      const concrete = /[`"'\d/\\:]/.test(b.evidence)
-      if (b.fixed || b.skipped || b.needsUser) {
-        let why = ''
-        if (!x.denied && !later(x)) why = t.why_no_check ?? 'nothing was run to check the step after it failed'
-        else if (!x.denied && (!b.evidence || (guess.test(`${b.cause} ${b.evidence}`) && !concrete))) why = t.why_guess ?? 'the Evidence is missing or a guess'
-        else if (b.fixed && !b.skipped && !b.needsUser && !later(x, true, x.match)) why = t.why_no_pass ?? 'Fixed needs a passing run after the failure'
-        if (why) {
-          if (x.asked < 2 && t.reject) notes.push(fill(t.reject, { ...s, why }))
-          x.asked += 1
-          if (x.asked >= 3) x.state = 'exhausted'
-          continue
-        }
-        x.state = b.needsUser ? 'needs_user' : b.skipped ? 'skipped' : 'fixed'
-        if (x.state === 'needs_user' && !x.notified && t.notify) {
-          x.notified = true
-          if (!/^\W*(?:needs (?:you|the user)|action needed|\u9700\u8981\u4f60)/i.test(String(message).trimStart().split('\n')[0] ?? '')) notes.push(fill(t.notify, s))
-        }
-        continue
-      }
-      if (x.denied) {
-        if (t.deny && x.rounds < 1) notes.push(fill(t.deny, s))
-        x.rounds = Math.max(x.rounds, 1)
-        x.state = 'exhausted'
-        continue
-      }
-      if (x.rounds >= 2) {
-        if (t.last && x.rounds === 2) notes.push(fill(t.last, s))
-        x.rounds += 1
-        if (x.rounds > 2) x.state = 'exhausted'
-        continue
-      }
-      x.rounds += 1
-      let line = fill((x.rounds === 1 ? t.retry : t.recheck) ?? '', { ...s, round: x.rounds })
-      if (x.sideEffect && t.side_effect) line = fill(t.side_effect, s)
-      else if (x.expensive && t.cheap) line = `${line} ${t.cheap}`
-      if (line) notes.push(line)
-    }
+    const notes = settle(agent, blocks, message, t).notes
     if (notes.length) return notes.join('\n\n')
     const left = open().filter((x) => x.asked < 2)
     if (left.length && t.need_report) {
@@ -410,7 +364,8 @@ export function reportStop(agent: string, message: string, earlier: readonly str
     for (const x of open()) if (x.asked >= 2) x.state = 'exhausted'
     const mine = entries.filter((x) => x.agent === agent && x.prompt === promptNo)
     const closed = mine.filter((x) => x.state !== 'open').map((x) => `${x.step} ${x.sig}`)
-    const quote = agent || !mine.length || blocks.some((b) => b.kind === 'expected') ? null : failureGap(message, closed)
+    const expected = blocks.some((b) => b.kind === 'expected') || toolExpected[agent] === promptNo
+    const quote = agent || !mine.length || expected ? null : failureGap(message, closed)
     if (quote && !gapSaid.includes(quote) && t.need_report) {
       gapSaid = [...gapSaid, quote].slice(-20)
       return fill(t.need_report, { list: `"${quote}"`, steps: t.need_rerun ? fill(t.need_rerun, { step: quote }) : '' })
@@ -418,6 +373,88 @@ export function reportStop(agent: string, message: string, earlier: readonly str
     return null
   } catch {
     return null
+  }
+}
+
+function settle(agent: string, blocks: readonly ReportBlock[], message: string, t: Texts): { notes: string[]; whys: Record<string, string>; matched: number } {
+  const open = () => entries.filter((x) => x.agent === agent && x.state === 'open')
+  const later = (x: Entry, ok?: boolean, match?: string) =>
+    calls.some((c) => c.agent === agent && c.seq > x.seq && (ok === undefined || c.ok === ok) && (match === undefined || c.match === match || c.alt === match && x.tool === 'background'))
+  const guess = /\b(?:maybe|probably|perhaps|might be|i guess|possibly|likely|seems? to be)\b|\u53ef\u80fd|\u4e5f\u8bb8|\u5927\u6982|\u5e94\u8be5\u662f/i
+  const notes: string[] = []
+  const whys: Record<string, string> = {}
+  let matched = 0
+  for (const b of blocks) {
+    const x = matchEntry(open(), b)
+    if (!x) continue
+    matched += 1
+    if (b.kind === 'expected') {
+      if (b.text.replace(/^[^:\uff1a\-]*[:\uff1a\-]/, '').trim()) x.state = 'expected'
+      continue
+    }
+    const s = { step: x.step }
+    const concrete = /[`"'\d/\\:]/.test(b.evidence)
+    if (b.fixed || b.skipped || b.needsUser) {
+      let why = ''
+      if (!x.denied && !later(x)) why = t.why_no_check ?? 'nothing was run to check the step after it failed'
+      else if (!x.denied && (!b.evidence || (guess.test(`${b.cause} ${b.evidence}`) && !concrete))) why = t.why_guess ?? 'the Evidence is missing or a guess'
+      else if (b.fixed && !b.skipped && !b.needsUser && !later(x, true, x.match)) why = t.why_no_pass ?? 'Fixed needs a passing run after the failure'
+      if (why) {
+        whys[x.key] = why
+        if (x.asked < 2 && t.reject) notes.push(fill(t.reject, { ...s, why }))
+        x.asked += 1
+        if (x.asked >= 3) x.state = 'exhausted'
+        continue
+      }
+      x.state = b.needsUser ? 'needs_user' : b.skipped ? 'skipped' : 'fixed'
+      if (x.state === 'needs_user' && !x.notified && t.notify) {
+        x.notified = true
+        if (!/^\W*(?:needs (?:you|the user)|action needed|\u9700\u8981\u4f60)/i.test(String(message).trimStart().split('\n')[0] ?? '')) notes.push(fill(t.notify, s))
+      }
+      continue
+    }
+    if (x.denied) {
+      if (t.deny && x.rounds < 1) notes.push(fill(t.deny, s))
+      x.rounds = Math.max(x.rounds, 1)
+      x.state = 'exhausted'
+      continue
+    }
+    if (x.rounds >= 2) {
+      if (t.last && x.rounds === 2) notes.push(fill(t.last, s))
+      x.rounds += 1
+      if (x.rounds > 2) x.state = 'exhausted'
+      continue
+    }
+    x.rounds += 1
+    let line = fill((x.rounds === 1 ? t.retry : t.recheck) ?? '', { ...s, round: x.rounds })
+    if (x.sideEffect && t.side_effect) line = fill(t.side_effect, s)
+    else if (x.expensive && t.cheap) line = `${line} ${t.cheap}`
+    if (line) notes.push(line)
+  }
+  return { notes, whys, matched }
+}
+
+export function reportFromTool(agent: string, text: string): { blocks: number; matched: number; closed: string[]; open: string[]; notes: string[] } {
+  const none = { blocks: 0, matched: 0, closed: [] as string[], open: [] as string[], notes: [] as string[] }
+  try {
+    const t = fr()?.texts
+    if (!t) return none
+    const message = String(text ?? '').slice(0, 6000)
+    const blocks = reportBlocks(message).filter((b) => !seenBlocks.includes(b.text))
+    const left = () => entries.filter((x) => x.agent === agent && x.state === 'open')
+    if (!blocks.length) return { ...none, open: left().map((x) => `${label(x)}: no Report has closed it yet`) }
+    seenBlocks = [...seenBlocks, ...blocks.map((b) => b.text)].slice(-50)
+    toolTexts = [...toolTexts, ...blocks.map((b) => b.text)].slice(-50)
+    if (blocks.some((b) => b.kind === 'expected')) toolExpected[agent] = promptNo
+    const before = left()
+    const rounds = new Map(before.map((x) => [x.key, x.rounds]))
+    const r = settle(agent, blocks, message, t)
+    const outcome: Record<string, string> = { fixed: 'fixed', skipped: 'skipped', needs_user: 'needs the user', expected: 'expected failure', exhausted: 'not closed; no more reminders for it' }
+    const closed = before.filter((x) => x.state !== 'open').map((x) => `${label(x)}: ${outcome[x.state] ?? x.state}`)
+    const open = left().map((x) => `${label(x)}: ${r.whys[x.key] ?? (x.rounds > (rounds.get(x.key) ?? x.rounds) ? 'the Report names a fix but no outcome yet' : 'no Report has closed it yet')}`)
+    return { blocks: blocks.length, matched: r.matched, closed, open, notes: r.notes }
+  } catch {
+    return none
   }
 }
 
@@ -455,6 +492,8 @@ export function reportStateForTest(reset = false): { entries: Entry[]; calls: nu
     gapSaid = []
     names = {}
     seenBlocks = []
+    toolTexts = []
+    toolExpected = {}
   }
   return { entries: entries.map((x) => ({ ...x })), calls: calls.length, handback: [...handback] }
 }
