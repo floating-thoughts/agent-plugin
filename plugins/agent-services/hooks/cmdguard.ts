@@ -4,7 +4,9 @@ import { overNext, overOut } from './override'
 import { onRulesClear, RX_INPUT_MAX, RX_SOURCE_MAX, rulesLive, rulesTable } from './rules'
 import { vaultMask } from './vault'
 import { auditRecord } from './audit_log'
-import { envguardDeny } from './envguard'
+import { envguardScreen } from './envguard'
+import { commandScript, gitTakesEverything, psProgram, shellBase } from './shell_parse'
+import type { Pipeline, Script, Stage } from './shell_parse'
 
 type Obj = Record<string, any>
 type CommandRule = { id: string; scope?: 'command' | 'stage'; unquote?: boolean; pattern: string; flags?: string; when?: string; reason: string }
@@ -44,7 +46,9 @@ function fill(text: string, key: string, value: string): string {
 }
 
 
-export function commandsOf(command: string): string[] {
+type LiteralWords = { powershell?: boolean; commas?: boolean }
+
+export function commandsOf(command: string, literal?: LiteralWords): string[] {
   const text = command
     .replace(/<<-?\s*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?\n\s*\2\s*(?=\n|$)/g, (s: string, _q: string, _w: string, at: number, all: string) =>
       /(?:^|[\s|;&(/])(?:(?:ba|da|z|k)?sh|pwsh|powershell)(?:\.exe)?(?:\s+-\S+)*\s*$/i.test(all.slice(all.lastIndexOf('\n', at - 1) + 1, at)) ||
@@ -54,30 +58,66 @@ export function commandsOf(command: string): string[] {
     .replace(/@(['"])[ \t]*\r?\n[\s\S]*?\r?\n\1@/g, "'Q'")
     .replace(/"[^"]*"/g, (s) => (s.includes('\n') && !/\$\(|`/.test(s) ? '"Q"' : s))
     .replace(/((?:^|\s)(?:-m|--message)(?:\s+|=))'[^']*'/g, (s, head: string) => (s.includes('\n') ? `${head}'Q'` : s))
-  return splitOutsideQuotes(text, /\n|;|&&|\|\||(?<![>&])&(?![&>])|\$\(|[()`]/)
+  const separators = literal ? /\n|;|&&|\|\||(?<![<>&])&(?![&>])|\$\(|[()`]/ : /\n|;|&&|\|\||(?<![>&])&(?![&>])|\$\(|[()`]/
+  return splitOutsideQuotes(text, separators, literal)
     .map((s) => s.trim())
     .filter(Boolean)
 }
 
-export function splitOutsideQuotes(text: string, sep: RegExp): string[] {
+export function splitOutsideQuotes(text: string, sep: RegExp, literal?: LiteralWords): string[] {
+  const separators = ';&|(), \t\r\n$`<>'
+  const protect = (span: string) => span.replace(literal ? /[;&|(), \t\r\n$`<>]/g : /[;&|()]/g,
+    (c) => String.fromCharCode(0xe000 + separators.indexOf(c)))
+  const restore = literal ? /[\ue000-\ue00d]/g : /[\ue000-\ue004]/g
+  const escape = literal?.powershell ? '`' : '\\'
   let out = ''
   for (let i = 0; i < text.length; i++) {
     const c = text[i]!
-    if (c === '\\') {
-      out += text.slice(i, i + 2)
+    if (c === escape) {
+      const span = text.slice(i, i + 2)
+      out += literal ? protect(span) : span
       i++
       continue
     }
-    const j = c === '"' || c === "'" ? text.indexOf(c, i + 1) : -1
+    if (literal && (c === '`' || text.startsWith('$(', i))) {
+      const end = shellExpansionEnd(text, i)
+      out += protect(text.slice(i, end + 1))
+      i = end
+      continue
+    }
+    let j = -1
+    if (c === '"' || c === "'") {
+      j = text.indexOf(c, i + 1)
+      if (literal && c === '"') {
+        for (j = i + 1; j < text.length && text[j] !== c; j++) if (text[j] === escape) j++
+        if (j >= text.length) j = -1
+      }
+    }
     if (j < 0) {
       out += c
       continue
     }
     const span = text.slice(i, j + 1)
-    out += c === '"' && /\$\(|`/.test(span) ? span : span.replace(/[;&|()]/g, (x) => String.fromCharCode(0xe000 + ';&|()'.indexOf(x)))
+    out += !literal && c === '"' && /\$\(|`/.test(span) ? span : protect(span)
     i = j
   }
-  return out.split(sep).map((s) => s.replace(/[\ue000-\ue004]/g, (x) => ';&|()'[x.charCodeAt(0) - 0xe000]!))
+  return out.split(sep).map((s) => s.replace(restore, (x) => separators[x.charCodeAt(0) - 0xe000]!))
+}
+
+function shellExpansionEnd(text: string, start: number): number {
+  const backtick = text[start] === '`'
+  let depth = 1
+  let quote = ''
+  for (let i = start + (backtick ? 1 : 2); i < text.length; i++) {
+    const c = text[i]!
+    if (c === '\\' && quote !== "'") { i++; continue }
+    if (backtick && c === '`') return i
+    if (quote) { if (c === quote) quote = ''; continue }
+    if (c === '"' || c === "'") quote = c
+    if (!backtick && c === '(') depth++
+    if (!backtick && c === ')' && --depth === 0) return i
+  }
+  return text.length - 1
 }
 
 export function wordsOf(stage: string): string[] {
@@ -91,8 +131,9 @@ export function programBase(token: string): string {
   return last.toLowerCase().replace(/\.(?:exe|cmd|bat|ps1|sh|py|js|mjs)$/, '')
 }
 
-export function programWords(stage: string): string[] {
-  let toks = wordsOf(stage.replace(/^\s*&\s*/, ''))
+export function programWords(stage: string, literal?: LiteralWords): string[] {
+  const text = stage.replace(/^\s*&\s*/, '')
+  let toks = literal ? splitOutsideQuotes(text, literal.commas ? /[\s,]+/ : /\s+/, literal).filter(Boolean) : wordsOf(text)
   while (toks.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(toks[0]!) || /^(?:sudo|env|time|nohup|command|exec|npx|bunx|call)$/i.test(toks[0]!))) toks = toks.slice(1)
   return toks
 }
@@ -113,49 +154,86 @@ export function shellLine(words: string[]): string | null {
   return null
 }
 
-function ruleMatch(rule: CommandRule, one: string): string | null {
-  const re = rx(rule.pattern, rule.flags ?? '')
-  if (!re) return null
-  const parts = rule.scope === 'stage' ? splitOutsideQuotes(one, /\|/).map((s) => s.trim()) : [one]
-  for (const part of parts) {
-    const bare = (m: string, a?: string, b?: string): string => (/^[-.:]/.test(a ?? b ?? '') ? (a ?? b)! : 'Q')
-    const text = rule.unquote ? part.replace(/"([^"\s]*)"|'([^'\s]*)'/g, bare).replace(/"[^"]*"|'[^']*'/g, 'Q') : part
-    if (re.test(text.slice(0, RX_INPUT_MAX))) return part
-  }
-  return null
+function stageText(stage: Stage): string {
+  const token = (value: string): string => /^[^\s"'|;&<>]+$/.test(value) ? value : JSON.stringify(value)
+  const [program, ...args] = stage.words
+  return [
+    ...(program ? [stage.shell === 'powershell' ? psProgram(program.value) : shellBase(program.value), ...args.map((a) => token(a.value))] : []),
+    ...stage.redirects.map((r) => r.fd + r.operator + (r.word ? ' ' + token(r.word.value) : '')),
+  ].join(' ')
 }
 
-function matches(command: string): { rule: CommandRule; command: string }[] {
+function ruleHeadMatches(rule: CommandRule, text: string): boolean {
+  const m = /^\^(\(\?:[a-zA-Z0-9_|?-]+\)|[a-zA-Z0-9_?-]+)/.exec(rule.pattern)
+  if (!m) return true
+  const head = rx(`^${m[1]}(?:\\s|$)`, rule.flags ?? '')
+  return head ? head.test(text.slice(0, 128)) : true
+}
+
+function ruleMatch(rule: CommandRule, pipe: Pipeline): string | null {
+  if (rule.id === 'takes_everything') return pipe.find(gitTakesEverything)?.source ?? null
+  if (rule.id === 'cat_without_input') {
+    const stage = pipe[0]
+    return pipe.length === 1 && stage?.shell === 'bash' && stage.words.length === 1 &&
+      shellBase(stage.words[0]!.value) === 'cat' && stage.redirects.length === 1 &&
+      /^(?:>|>>)$/.test(stage.redirects[0]!.operator) ? stage.source : null
+  }
+  const re = rx(rule.pattern, rule.flags ?? '')
+  if (!re) return null
+  if (rule.scope === 'stage') {
+    return pipe.find((s) => {
+      const text = stageText(s)
+      return text.length > RX_INPUT_MAX ? re.test(text.slice(0, RX_INPUT_MAX)) || ruleHeadMatches(rule, text) : re.test(text)
+    })?.source ?? null
+  }
+  const full = pipe.map(stageText).join(' | ')
+  const matched = full.length > RX_INPUT_MAX ? re.test(full.slice(0, RX_INPUT_MAX)) || ruleHeadMatches(rule, full) : re.test(full)
+  return matched ? pipe.map((s) => s.source).join(' | ') : null
+}
+
+function matches(script: Script): { rule: CommandRule; command: string }[] {
   const rules = table()?.commands
   if (!Array.isArray(rules)) return []
+  const pipes = [...script.pipes]
+  for (const pipe of pipes) for (const stage of pipe) for (const g of stage.groups) pipes.push(...g.script.pipes)
   const out: { rule: CommandRule; command: string }[] = []
   for (const rule of rules) {
-    for (const one of commandsOf(command)) {
-      const hit = ruleMatch(rule, one)
+    for (const pipe of pipes) {
+      const hit = ruleMatch(rule, pipe)
       if (hit !== null) {
         out.push({ rule, command: hit })
         break
       }
     }
   }
+  if (script.unscreenable && !out.length) {
+    out.push({
+      rule: {
+        id: 'unscreenable',
+        pattern: '',
+        when: 'always',
+        reason: 'agent-services note: "{command}" cannot be screened statically (too deeply nested, too long, or dynamic command input), so it was refused.',
+      },
+      command: script.unscreenable,
+    })
+  }
   return out
 }
 
 export function commandRule(command: string): { id: string; command: string; when: string } | null {
-  const m = matches(String(command ?? ''))[0]
+  const m = matches(commandScript(String(command ?? '')))[0]
   return m ? { id: m.rule.id, command: m.command, when: m.rule.when ?? 'always' } : null
 }
 
 export async function cmdguardBash($: EngineInterface, e: Obj, next: (e: Obj) => Promise<any>): Promise<any> {
-  const env = envguardDeny(e)
-  if (env !== null) {
-    await cmdguardAudit($, e)
-    return { deny: env }
+  const { script, deny: env } = envguardScreen(e)
+  if (env !== null || script === null) {
+    void cmdguardAudit($, e).catch(() => {})
+    return { deny: env ?? '' }
   }
   await rulesLive()
-  const command = String(e?.command ?? '')
   let others: boolean | null = null
-  for (const { rule, command: hit } of matches(command)) {
+  for (const { rule, command: hit } of matches(script)) {
     if (rule.when === 'others_running') {
       if (others === null) {
         const list: Obj[] = await Promise.resolve($.agent.list()).catch(() => [])
@@ -186,7 +264,7 @@ async function cmdguardAudit($: EngineInterface, e: Obj): Promise<void> {
 }
 
 export function installCmdguard(on: any): void {
-  on('tool.call', { tool: ['Bash', 'PowerShell'] }, async ($: EngineInterface, e: Obj, n: any) => {
+  on('tool.call', { tool: ['Bash', 'PowerShell', 'Monitor'] }, async ($: EngineInterface, e: Obj, n: any) => {
     const o = overNext(n)
     const own = await cmdguardBash($, e, o.next)
     const answer = await overOut(own, o, e, 'deny', true)
@@ -198,18 +276,28 @@ export function installCmdguard(on: any): void {
 
 
 function hostOf(raw: string): { host: string; path: string; port: string } | null {
-  const s = raw.trim()
-  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : /^[\w-]+(\.[\w-]+)+([:/?#]|$)/.test(s) ? `https://${s}` : null
-  if (withScheme === null) return null
-  const m = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/?#]*@)?([^/:?#]+)(?::(\d+))?([^?#]*)/i.exec(withScheme)
-  return m ? { host: m[1]!.toLowerCase().replace(/\.$/, ''), port: m[2] ?? '', path: m[3] ?? '' } : null
+  const s = raw.trim().replace(/[\t\r\n]/g, '')
+  const scheme = /^(?:https?|ftp):|^[a-z][a-z0-9+.-]*:\/\//i.test(s)
+  const relative = /^[\\/]{2}/.test(s)
+  if (!s || (!scheme && !relative && /^[\\/]/.test(s))) return null
+  try {
+    const u = new URL(scheme ? s : relative ? `https:${s}` : `https://${s}`)
+    const host = u.hostname.replace(/\.$/, '')
+    if (!host || (!scheme && !relative && !host.includes('.'))) return null
+    return { host, port: u.port, path: u.pathname }
+  } catch {
+    return null
+  }
 }
 
 export function isMailUrl(raw: string): boolean {
   const mail = table()?.mail
   const u = typeof raw === 'string' ? hostOf(raw) : null
   if (!mail || u === null) return false
-  if ((mail.hosts ?? []).some((h) => u.host === h || u.host.endsWith(`.${h}`))) return true
+  if ((mail.hosts ?? []).some((h) => {
+    const host = hostOf(`https://${h}`)?.host
+    return host && (u.host === host || u.host.endsWith(`.${host}`))
+  })) return true
   for (const r of mail.urls ?? []) {
     const hostOk = r.host === undefined || (rx(r.host, 'i')?.test(u.host) ?? false)
     const portOk = r.port === undefined || (rx(r.port)?.test(u.port) ?? false)
@@ -227,13 +315,13 @@ export function urlsIn(input: unknown): string[] {
     if (depth > 6) return
     if (typeof v === 'string') {
       if (keys?.test(key)) out.push(v)
-      for (const m of v.matchAll(/https?:\/\/[^\s"'`<>)\]}\\]+/gi)) {
+      for (const m of v.matchAll(/https?:[^\s"'`<>)\]}]+/gi)) {
         out.push(m[0])
         let rest = m[0].slice(1)
         try {
           rest = decodeURIComponent(rest)
         } catch {}
-        for (const n of rest.matchAll(/https?:\/\/[^\s"'`<>)\]}\\]+/gi)) out.push(n[0])
+        for (const n of rest.matchAll(/https?:[^\s"'`<>)\]}]+/gi)) out.push(n[0])
       }
     } else if (Array.isArray(v)) {
       v.forEach((x) => walk(x, key, depth + 1))

@@ -5,8 +5,9 @@ import { dashboardGrant, GRANT_REASON, PUBLISH_START_WAIT_MS } from './dashboard
 import { publishBoards } from './boss'
 import { briefed, flowAfter, flowLock, flowPrompt, flowSessionStart, flowStart, flowTurnEnd, installFlow, withPending } from './flow'; import { installConcurrency, stepWatch } from './concurrency'
 import { Guard } from './guard'; import { goalPushPrompt, goalPushSession } from './goal_push'; import { mainTurnActivity, mainTurnRunning } from './task_wire'
+import { methodsSignedOut } from './methods'
 import { FLUSH_EVERY_MS, Outbox } from './outbox'; import { PANEL_EVERY_MS } from './panel'
-import { gatePlaces, holdWrite, methodsStart, planExit, planModeSeen, pushAgain, pushLessons, pushStart } from './phase'
+import { gatePlaces, holdWrite, methodsStart, planExit, planModeSeen, pushAgain, pushLessons, pushStart, sourceNotes, sourceStart } from './phase'
 import { receiptIdle, receiptResetHold, receiptResolved, receiptSpawn, startReceipt } from './receipt'
 import { PRICES } from './prices'
 import { engineStore, type KV } from './store'
@@ -134,6 +135,7 @@ async function build($: EngineInterface): Promise<Rt | null> {
       outbox,
       durable: { fs, dir },
       claudeHash: engineClaudeHash($),
+      onSignedOut: () => void methodsSignedOut($),
       shellVersion: await shellVersion($),
       harness: HARNESS,
     })
@@ -159,7 +161,7 @@ async function build($: EngineInterface): Promise<Rt | null> {
     const core = new Core({
       transport,
       store,
-      guard: new Guard({ transport }),
+      guard: new Guard({ transport, sessionFraming: true }),
       harness: HARNESS,
       ...wiring.coreOptions(),
     })
@@ -225,7 +227,7 @@ export const register: Register = (on) => {
 
   on('session.start', async ($, e: Ev, next) => {
     declare($)
-    const pending = ready($)
+    const pending = ready($); void pending.then(sourceStart)
     const asking = canAskNow($, e.isInteractive)
     const out = await next(e); await flowStart($, ready($))
     const r = await pending
@@ -329,7 +331,7 @@ export const register: Register = (on) => {
     const a = await send($, 'prompt', e.agentId ?? null, { origin: e.origin?.kind ?? null })
     show($, a?.notice, a?.action === 'inject')
     const blocks = a?.action === 'inject' && a.context && a.context.length ? [a.context.join('\n')] : []
-    blocks.push(...(await pushLessons(ready($), e.agentId, () => $.session.cwd())), ...(await flowPrompt($, e, ready($))), ...(await watchPrompt($, e)), ...mcpPromptNote(e), ...(await overridePrompt($, e)))
+    blocks.push(...(await sourceNotes(ready($), e.agentId)), ...(await pushLessons(ready($), e.agentId, () => $.session.cwd())), ...(await flowPrompt($, e, ready($))), ...(await watchPrompt($, e)), ...mcpPromptNote(e), ...(await overridePrompt($, e)))
     const note = !e.agentId && (await ready($)) ? await onboardingNote($) : null
     if (note) blocks.push(note)
     return blocks.length ? next({ ...e, context: [...(e.context ?? []), ...blocks] }) : next(e)

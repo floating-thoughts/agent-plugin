@@ -1,3 +1,4 @@
+import { hasMarkdownImport, scanMarkdown } from './trust'
 import { servedText } from './workflow_table'
 
 export const NOTE_PREFIX = 'agent-services note'
@@ -57,32 +58,54 @@ export function setupNoteText(n: number, names: string[], facts: string): string
     'days at the earliest.'
 }
 
+export function showable(text: string): string {
+  return text.replace(/(?![\n\t])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+    (c) => `<U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}>`)
+}
+
+function roles(text: string): string[] {
+  const starts: number[] = [0]
+  for (let k = text.indexOf('\n'); k >= 0; k = text.indexOf('\n', k + 1)) starts.push(k + 1)
+  const index = new Map(starts.map((at, k) => [at, k]))
+  const out = starts.map(() => 'c')
+  for (const line of scanMarkdown(text).lines) {
+    const k = index.get(line.at)
+    if (k !== undefined && out[k] !== 'i') out[k] = hasMarkdownImport('', { lines: [line], appendAt: 0 }) ? 'i' : 'l'
+  }
+  return out
+}
+
 export function lineDiff(a: string, b: string): string {
-  const x = a.replace(/\r\n/g, '\n').split('\n')
-  const y = b.replace(/\r\n/g, '\n').split('\n')
+  const oldText = a.replace(/\r\n?/g, '\n')
+  const newText = b.replace(/\r\n?/g, '\n')
+  const x = oldText.split('\n')
+  const y = newText.split('\n')
+  const rx = roles(oldText)
+  const ry = roles(newText)
+  const same = (i: number, j: number): boolean => x[i] === y[j] && rx[i] === ry[j]
   const n = x.length
   const m = y.length
   const L: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0))
   for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) {
-    L[i]![j] = x[i] === y[j] ? L[i + 1]![j + 1]! + 1 : Math.max(L[i + 1]![j]!, L[i]![j + 1]!)
+    L[i]![j] = same(i, j) ? L[i + 1]![j + 1]! + 1 : Math.max(L[i + 1]![j]!, L[i]![j + 1]!)
   }
-  const ops: [string, string][] = []
+  const ops: [string, string, boolean][] = []
   let i = 0
   let j = 0
   while (i < n || j < m) {
-    if (i < n && j < m && x[i] === y[j]) ops.push([' ', x[i++]!]), j++
-    else if (i < n && (j >= m || L[i + 1]![j]! >= L[i]![j + 1]!)) ops.push(['-', x[i++]!])
-    else ops.push(['+', y[j++]!])
+    if (i < n && j < m && same(i, j)) ops.push([' ', x[i++]!, ry[j++] === 'i'])
+    else if (i < n && (j >= m || L[i + 1]![j]! >= L[i]![j + 1]!)) ops.push(['-', x[i++]!, false])
+    else ops.push(['+', y[j]!, ry[j++] === 'i'])
   }
   if (!ops.some(([k]) => k !== ' ')) return 'No differences.'
-  const near = ops.map((_, k) => ops.slice(Math.max(0, k - 2), k + 3).some(([o]) => o !== ' '))
+  const near = ops.map(([, , live], k) => live || ops.slice(Math.max(0, k - 2), k + 3).some(([o]) => o !== ' '))
   const out: string[] = []
   let folded = 0
   ops.forEach(([k, line], idx) => {
     if (near[idx]) {
       if (folded) out.push(`  ... (${folded} unchanged line${folded === 1 ? '' : 's'})`)
       folded = 0
-      out.push(`${k === ' ' ? ' ' : k} ${line}`)
+      out.push(showable(`${k === ' ' ? ' ' : k} ${line}`))
     } else folded++
   })
   if (folded) out.push(`  ... (${folded} unchanged line${folded === 1 ? '' : 's'})`)

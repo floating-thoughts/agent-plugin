@@ -281,13 +281,15 @@ export const HOOKS: readonly HookRow[] = [
     shown: 'Nothing; the transcript keeps the masked rows.',
   },
   {
-    event: 'tool.call', matcher: 'tool: Bash, PowerShell', file: 'cmdguard.ts', does: ['deny', 'file'],
+    event: 'tool.call', matcher: 'tool: Bash, PowerShell, Monitor', file: 'cmdguard.ts', does: ['deny', 'file'],
     what: 'Signed in or not, the secret dump guard (envguard.ts) first denies a command that would print every ' +
       'environment variable or a whole secret store into the transcript: env or printenv with no name, a bare set, ' +
       'export -p, declare -x, Get-ChildItem env:, [Environment]::GetEnvironmentVariables(), reg query of the user or ' +
       'system Environment key without /v, reading .env files, .agent_secrets or a private SSH key, cmdkey /list, also ' +
       'inside ssh, wsl, cmd /c, bash -c and powershell -Command or -EncodedCommand. Reading one named variable and ' +
       'listing names only pass; a description or a command comment that starts with "env dump ok: <reason>" skips it. ' +
+      'It also denies a command that writes, on the same line, a file a later program on that line loads on its own; ' +
+      'a command it cannot finish checking (an error, or more than 1.5 s) is denied as too long or complex. ' +
       'Then, with the served rule tables (signed in): a find, grep -r, rg or ls -R, or a PowerShell Get-ChildItem ' +
       '-Recurse (gci, dir, ls), whose path argument is a whole drive or the home folder, and a `cat >` with no input ' +
       'are denied (a drive reached through an earlier cd is not seen), and a git command that takes every changed file is denied ' +
@@ -364,6 +366,14 @@ export const HOOKS: readonly HookRow[] = [
       'command kind per conversation (main and each subagent); a call whose description starts with ' +
       '"single process: <reason>" is skipped. The call is never changed or held. Sends nothing.',
     shown: 'A note to the model with the task id; for a command started with run_in_background, a reminder later; the hardware hint once per command kind.',
+  },
+  {
+    event: 'tool.call', matcher: 'tool: Bash, PowerShell', file: 'backup.ts', does: ['deny', 'context', 'file', 'process'],
+    what: 'Always on. Before supported Bash or PowerShell deletes and overwrites, it keeps one verified copy per path. ' +
+      'Copies go to ~/.agent-services/backups, or to <drive>:/.agent-services-backups when Windows can restrict the ' +
+      'backup folder on that drive to the current user. A path over 1 GB triggers a refusal. Repeating the same call ' +
+      'within ten minutes runs it without a copy of the oversized paths. Sends nothing.',
+    shown: 'A note to the model reports backups, unresolved paths, and permanently kept files with secret-like names.',
   },
   {
     event: 'classic.Stop', matcher: 'stop_hook_active: [true, false]', file: 'watch.ts', does: ['deny', 'context', 'file', 'ui'],

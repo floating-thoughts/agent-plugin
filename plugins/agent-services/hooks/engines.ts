@@ -5,6 +5,7 @@ import { loadRules, RULES_OFF_LINE, RULES_PENDING_LINE, rulesLive, rulesSettled,
 import { agentResult, notificationEvent } from './subagents'
 import { vaultAppend, vaultPendingLine, vaultPrompt, vaultSecrets, vaultToolOut } from './vault'
 import { installWatch, watchEnsureTick } from './watch'
+import { backupPurge, installBackup } from './backup'
 import { runEnd, runLimitsStart } from './run_limits'
 import { jitPrompt, jitStart, jitToolEnd, jitToolStart } from './just_in_time'
 import { carryNow } from './carry'
@@ -43,6 +44,7 @@ let gateHeld: string[] = []
 export function installEngines(on: any): void {
   installCmdguard(on)
   installWatch(on)
+  installBackup(on)
   installCacheBreak(on)
   on('tool.call', { tool: 'mcp__agent-services__task_state' }, async ($: EngineInterface, e: Obj) => failureHint($, e, await taskStateTool($, e)))
     .catch(() => ({ result: 'task_state failed inside the agent-services plugin (an unexpected error in the plugin, not in your request), so nothing was recorded. What to do: retry the same call once; if it fails again, continue with what does not need the task state and tell the user that the plugin\'s task_state tool failed (they can run /agent-services info log to see the plugin log). This answer is advice only and does not hold your turn; you may skip the task-state step for now.' }))
@@ -82,6 +84,7 @@ export async function toolsStart($: EngineInterface, svc: { authState(): Promise
 export async function rulesStart($: EngineInterface, svc: RulesSvc, rt?: Ready): Promise<void> {
   if (rt) void jitStart(rt as any)
   void resumeStart($, rt)
+  void backupPurge($).then((notes) => { for (const note of notes) $.ui.log(note) }).catch(() => undefined)
   await Promise.all([registerOverride($), registerUndo($)])
   if ((await loadRules(svc, engineStore($))) !== 'off') {
     return carryNow($, false)
