@@ -57,7 +57,6 @@ export function render(metricsOn: boolean, saved: unknown, counts: Counts, ask =
   const head: string[] = []
   let tail: string | null = null
   let short: string | null = null
-  const usd = isObj(saved) ? saved.usd : undefined
   if (!metricsOn) {
     tail = ask ? HINT_OFF : null
     short = ask ? HINT_OFF_SHORT : null

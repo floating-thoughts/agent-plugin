@@ -83,15 +83,6 @@ let toolsBaseline = false
 let toolsChangedAt: number | null = null
 let counts: CacheCounts = zeroCounts()
 
-async function nowOf($: EngineInterface): Promise<number> {
-  try {
-    const n = Number(await $.clock.now())
-    return Number.isFinite(n) ? n : Date.now()
-  } catch {
-    return Date.now()
-  }
-}
-
 async function active(rt: Ready): Promise<boolean> {
   if (rt === undefined) return true
   try {

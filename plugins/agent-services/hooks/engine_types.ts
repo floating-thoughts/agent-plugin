@@ -29,4 +29,3 @@ export interface KV {
 
 export type Clock = () => number
 export type Random = (n: number) => Uint8Array
-export type ReadText = (path: string) => Promise<string | null>

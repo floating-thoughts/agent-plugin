@@ -2,7 +2,7 @@ import type { EngineInterface } from 'claude-code'
 import { ensureAgentIgnore } from './agent_files'
 import { concat, hex, utf8 } from './e2e'
 import { sha256 } from './noble.js'
-import { jobsDir } from './task_state_io'
+import { HEAL_MS, jobsDir, missWait, pause, readShared, WRITE_TRIES, writeShared } from './task_state_io'
 
 type Obj = Record<string, any>
 
@@ -220,16 +220,10 @@ async function saveHead($: EngineInterface, path: string, head: AuditHead): Prom
   } catch {}
 }
 
-async function readLog($: EngineInterface, path: string): Promise<{ kind: 'absent' } | { kind: 'error' } | { kind: 'text'; text: string }> {
-  try {
-    return { kind: 'text', text: String(await $.fs.read(path)) }
-  } catch {
-    let there = false
-    try {
-      there = (await $.fs.exists(path)) === true
-    } catch {}
-    return there ? { kind: 'error' } : { kind: 'absent' }
-  }
+async function readLog($: EngineInterface, path: string, versioned = false): Promise<{ kind: 'absent' | 'error'; version?: number } | { kind: 'text'; text: string; version?: number }> {
+  const got = await readShared($, path, (t) => t.endsWith('\n'), versioned)
+  if (got.kind !== 'absent') return got
+  return (await Promise.resolve($.fs.exists(path)).catch(() => false)) === true ? { kind: 'text', text: '', version: got.version } : got
 }
 
 const stamp = (ms: number): string => new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
@@ -262,17 +256,30 @@ export function auditTapSet(): boolean {
   return auditTap !== null
 }
 
-async function appendOnce($: EngineInterface, e: AuditEntry): Promise<boolean> {
+async function healLine($: EngineInterface, e: AuditEntry, path: string, n: number, m: string, heals: number): Promise<void> {
+  try {
+    await pause($, HEAL_MS + Math.random() * HEAL_MS)
+    const raw = await readLog($, path)
+    if (raw.kind !== 'text' || macAt(raw.text, n) === m) return
+    const first = parseAuditLine(linesOf(raw.text)[0] ?? '')
+    if (first && first.n > n) return
+    const run = () => appendOnce($, e, heals - 1).catch(() => false)
+    lock = lock.then(run, run)
+  } catch {}
+}
+
+async function appendOnce($: EngineInterface, e: AuditEntry, heals = 5): Promise<boolean> {
   const dir = await jobsDir($)
   if (!dir) return false
   const path = `${slashed(dir)}/${AUDIT_FILE}`
   const k = await auditKey($, true)
   if (!k) return false
   await ensureAgentIgnore($, slashed(dir))
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < WRITE_TRIES; attempt++) {
+    if (attempt) await pause($, missWait(attempt))
     const fresh = k.fresh && attempt === 0
     let head = k.fresh ? null : headOf((await heads($))[path])
-    const raw = await readLog($, path)
+    const raw = await readLog($, path, true)
     if (raw.kind === 'error') return false
     let text = raw.kind === 'text' ? raw.text : ''
     let start: { n0: number; p0: string } | null = null
@@ -293,24 +300,25 @@ async function appendOnce($: EngineInterface, e: AuditEntry): Promise<boolean> {
     if (!text) start = start ?? { n0: n, p0: prev }
     const sep = text && !text.endsWith('\n') ? '\n' : ''
     const out = `${text}${sep}${line}\n`
-    await $.fs.write(path, out)
+    if ((await writeShared($, path, out, raw.version)) === 'missed') continue
     const m = parseAuditLine(line)!.m
     const n0 = start?.n0 ?? head?.n0 ?? 1
     const p0 = start?.p0 ?? head?.p0 ?? AUDIT_GENESIS
     const back = await readLog($, path)
-    if (!(back.kind === 'text' && macAt(back.text, n) === m)) {
-      if (attempt === 0) continue
+    if (raw.version === undefined && !(back.kind === 'text' && macAt(back.text, n) === m)) {
+      if (attempt < 5) continue
       return false
     }
     const now = headOf((await heads($))[path])
     if (now && now.n0 === n0 && now.n === n && now.m !== m) {
       const again = await readLog($, path)
       if (!(again.kind === 'text' && macAt(again.text, n) === m)) {
-        if (attempt === 0) continue
+        if (attempt < 5) continue
         return false
       }
     }
     await saveHead($, path, { n, m, n0, p0, ...(gone !== undefined ? { gone } : {}) })
+    if (raw.version === undefined && heals > 0) void healLine($, e, path, n, m, heals)
     try {
       auditTap?.(parseAuditLine(line)!)
     } catch {}

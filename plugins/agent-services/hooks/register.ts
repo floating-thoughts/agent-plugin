@@ -16,7 +16,7 @@ import { engineSleep, installTools, SESSION_FALLBACK, svcAuthLine, toolInput } f
 import { probeProcess, processRunner, updateCheck, type Gate } from './update'
 import { bandSetter, createWiring, engineChunks, installBand, notePlan, svcTransport, withRealWindow, type Wiring } from './wiring'
 import { canAskNow } from './choice'
-import { appendRow, denied, installEngines, mailGate, toolsStart, promptIn, cacheStep, cacheStepStart, cacheTurnEnd, rulesStart, spawnDenied, spawnGated, stopCheck, toolRun } from './engines'; import { budgetCheck, budgetSpawnCheck, budgetTurn } from './budget'; import { snapPromptStart, snapSessionEnd, snapSpawnStart, snapTurnEnd } from './snapshot'; import { spawnGate } from './subagents'; import { watchPrompt } from './watch'; import { spawnCap, spawnCutLine, spawnRun } from './spawn_run'; import { jobsClaim, jobsClaimScope } from './jobs_view'; import { handoverReceipts } from './evidence'; import { dispatchFacts } from './delegate'; import { resumeCompact, resumeSessionEnd } from './resume'
+import { appendRow, denied, installEngines, letThrough, mailGate, toolsStart, promptIn, cacheStep, cacheStepStart, cacheTurnEnd, rulesStart, spawnDenied, spawnGated, stopCheck, toolRun } from './engines'; import { budgetCheck, budgetSpawnCheck, budgetTurn } from './budget'; import { snapPromptStart, snapSessionEnd, snapSpawnStart, snapTurnEnd } from './snapshot'; import { spawnGate } from './subagents'; import { watchPrompt } from './watch'; import { spawnCap, spawnCutLine, spawnRun } from './spawn_run'; import { jobsClaim, jobsClaimScope } from './jobs_view'; import { handoverReceipts } from './evidence'; import { dispatchFacts } from './delegate'; import { resumeCompact, resumeSessionEnd } from './resume'
 import { mcpCheckStart, mcpPromptNote } from './mcp_check'
 import { noToolsDeny } from './ownership'
 import { sealedEnd, sealedGate, sealedStart, sealedTurnEnd } from './sealed_wire'
@@ -242,7 +242,7 @@ export const register: Register = (on) => {
   }).catch(($, e, next) => next(e))
 
   on('agent.spawn', async ($, e: Ev, n) => { const o = overNext(n); const next = o.next; return overOut(await jobsClaimScope(e, async () => { const c = spawnCap(); try { planModeSeen(e)
-    const off = await c.stage('routing switch', routingOff($), true); const gate = off ? null : await c.stage('steps gate', spawnGate($, e, ready($)), null) ?? await c.stage('job claim', jobsClaim($, e, ready($)), null) ?? await c.stage('change budget', budgetSpawnCheck($, e, ready($)), null); if (gate) return c.stage('refusal record', spawnDenied($, e, gate, 'steps_gate', ready($)), { deny: gate }); await c.stage('snapshot', snapSpawnStart($, e, ready($)), undefined)
+    const off = await c.stage('routing switch', routingOff($), true); const gate = off ? null : await c.stage('steps gate', spawnGate($, e, ready($)), null) ?? await c.stage('job claim', jobsClaim($, e, ready($)), null) ?? await c.stage('change budget', budgetSpawnCheck($, e, ready($)), null); if (gate && !(await c.stage('grant record', letThrough($, e, gate, 'steps_gate', ready($), { spawn: true }), overrideLets(false)))) return c.stage('refusal record', spawnDenied($, e, gate, 'steps_gate', ready($)), { deny: gate }); await c.stage('snapshot', snapSpawnStart($, e, ready($)), undefined)
     const call = e.tool_use_id ?? null
     if (off) return spawnRun($, e, e, next, ready($), false, c); const agent = e.parentAgentId ?? null
     const a = await c.stage('routing request', send($, 'dispatch', agent, {
@@ -255,7 +255,7 @@ export const register: Register = (on) => {
       call, ...(await c.stage('dispatch facts', dispatchFacts($, agent), {})),
     }), null)
     show($, spawnLine(a))
-    if (a?.action === 'deny') {
+    if (a?.action === 'deny' && !(await c.stage('grant record', letThrough($, e, denyReason(a.reason), 'other', ready($), { spawn: true }), overrideLets(false)))) {
       return { deny: denyReason(a.reason) }
     }
     const base: Ev = a?.action === 'rewrite' && a.set ? { ...e, model: a.set.model } : e; const brief: Ev = await c.stage('brief', briefed($, a, base), base)
@@ -282,6 +282,7 @@ export const register: Register = (on) => {
   on('tool.call', async ($, e: Ev, n) => { const o = overNext(n); const next = o.next; return overOut(await (async () => {
     let rule = 'sealed_key'; const held = sealedGate(e) ?? ((rule = 'webmail'), await mailGate(e)) ?? ((rule = 'no_tools'), noToolsDeny(e)) ?? ((rule = 'plan_hold'), await holdWrite(ready($), e.tool, toolInput(e), () => $.session.cwd(), e.agentId, () => gatePlaces($))) ?? ((rule = 'project_lock'), await flowLock($, e, ready($))) ?? (await budgetCheck($, e, ready($)))
     if (held && !overrideLets(overrideSafety(rule, held))) return (o.safety = overrideSafety(rule, held), planExit(e, { deny: held }), denied($, e, held, rule, ready($)))
+    if (held) await letThrough($, e, held, rule, ready($), { safety: overrideSafety(rule, held) })
     const fields = { tool: e.tool, input: toolInput(e), call: e.tool_use_id ?? null }
     const agent = e.agentId ?? null
     const a = await send($, 'pre_tool', agent, fields)

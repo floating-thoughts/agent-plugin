@@ -28,6 +28,7 @@ export const NUDGE_STORE_KEY = 'checkpoint_span'
 
 const fresh = (now: number): State => ({ since: now, prompts: 0, turns: 0, shown: null, why: '', ignored: 0, holdDue: false, spanUsed: false, note: null })
 let st: State = fresh(Date.now())
+let beforeHold: State | null = null
 let loaded = false
 let sessionKey: string | null = null
 
@@ -151,11 +152,17 @@ export function nudgeStop(lastMessage: unknown, now: number): string | null {
   }
   if (!st.holdDue || userCheckpoint) return null
   const text = servedText('checkpoint', 'hold', { tool: tool(), why: st.why, count: st.ignored, skip: NUDGE_SKIP })
+  beforeHold = { ...st }
   st.holdDue = false
   st.ignored = 0
   st.shown = null
   spanOver(now)
   return text ? `${NOTE_LABEL} ${text}` : null
+}
+
+export function nudgeUngiven(): void {
+  if (beforeHold) st = beforeHold
+  beforeHold = null
 }
 
 

@@ -51,10 +51,6 @@ export function wrap(role: string, phase: string, version: string, itemId: strin
   return methodBlock(role, phase, version, itemId, text, null)
 }
 
-export function wrapPack(key: string, version: string, itemId: string, text: string): string {
-  return packBlock(key, version, itemId, text, null)
-}
-
 function servedText(text: string): string {
   return clean(text).replace(/<(?=[\s/]*agent-(?:method|pack)\b)/gi, '&lt;')
 }
@@ -72,10 +68,10 @@ function methodBlock(role: string, phase: string, version: string, id: string, t
   return framedBlock('agent-method', `id="${role}/${phase}/${id}@${version}"`, text, marker)
 }
 
-function packBlock(key: string, version: string, id: string, text: string, marker: string | null): string {
-  if (!/^[a-z][a-z0-9-]{1,39}$/.test(key) || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id) ||
+function packBlock(key: string, version: string, items: GuardItem[], marker: string | null): string {
+  if (!/^[a-z][a-z0-9-]{1,39}$/.test(key) || !items.every((i) => /^[a-z0-9][a-z0-9-]{0,63}$/.test(i.id)) ||
       checkSchema(version, { $ref: '#/definitions/Version' }).length) throw new GuardError(503, 'bad_response')
-  return framedBlock('agent-pack', `key="${key}" id="${id}" version="${version}"`, text, marker)
+  return framedBlock('agent-pack', `key="${key}" version="${version}"`, items.map((i) => `[${i.id}] ${i.text}`).join('\n'), marker)
 }
 
 export function clean(text: string): string {
@@ -97,7 +93,7 @@ export type GuardAnswer = {
 }
 export type ToolboxAnswer =
   | { kind: 'index'; version: string; note: string; entries: Record<string, string> }
-  | { kind: 'pack'; key: string; title: string; version: string; topic: string | null; items: GuardItem[]; branched: number; files?: { count: number; bytes: number } }
+  | { kind: 'pack'; key: string; title: string; version: string; topic: string | null; text: string; branched: number; files?: { count: number; bytes: number } }
 
 export type GuardOpened = {
   session_token: string
@@ -303,11 +299,9 @@ export class Guard {
       if (b.key !== key || list.some((i) => sha256Hex(utf8(i.text)) !== i.sha256)) throw new GuardError(503, 'bad_response')
       const version = b.version as string
       size += unmarkedBytes(b.title as string)
-      const items = list.map((i) => {
-        size += unmarkedBytes(i.text)
-        return { id: i.id, text: packBlock(key, version, i.id, i.text, s.marker) }
-      })
-      answer = { kind: 'pack', key, title: servedText(b.title as string), version, topic: topic ?? null, items, branched: b.branched as number }
+      for (const i of list) size += unmarkedBytes(i.text)
+      const text = packBlock(key, version, list, s.marker)
+      answer = { kind: 'pack', key, title: servedText(b.title as string), version, topic: topic ?? null, text, branched: b.branched as number }
       if (isObj(b.files)) answer.files = { count: b.files.count as number, bytes: b.files.bytes as number }
     }
     if (!this.sessions.has(s.token)) throw new GuardError(401, 'session_token_required')

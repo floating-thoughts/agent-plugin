@@ -1,7 +1,7 @@
 import type { EngineInterface } from 'claude-code'
-import { checkpointCall, checkpointPersonPrompt, checkpointTurnEnd, recheckCheckpoint, setupCheckpoint } from './checkpoint'
+import { checkpointCall, checkpointCompacted, checkpointPersonPrompt, checkpointTurnEnd, recheckCheckpoint, setupCheckpoint } from './checkpoint'
 import { countForeground, setTurnFacts, takeAdvice } from './delegate'
-import { briefFor, notePersonPrompt, takeRouteHint } from './flow_state'
+import { briefFor, notePersonPrompt, notePlanDone, planDoneSeen, takeRouteHint } from './flow_state'
 import { takeNotice } from './methods'
 import { methodsLevel } from './methods_level'
 import { rulesTable } from './rules'
@@ -16,7 +16,10 @@ import { servedText } from './workflow_table'
 import { captureTurnEnd, mainTurnFinished, releaseHold } from './task_wire'
 import { stallTurnEnd } from './stall'
 import { oneLine } from './placeholders'
-import { jitDeliveryTaken } from './just_in_time'
+import { jitDeliveryTaken, jitTaskState } from './just_in_time'
+import { overrideLets, overrideSafety } from './override'
+import { planModeSeen } from './phase'
+import { projectDir } from './task_state_io'
 import { watchEnsureTick } from './watch'
 import { NOTE_LABEL } from './review'
 import { readPlan } from './plan_file'
@@ -172,12 +175,10 @@ export function briefedPrompt(prompt: unknown, rule: string | null): string | nu
 }
 
 
-let lastStatus = ''
 let openDecisions = 0
 let lastReady = ''
 
 export function withPending(text: string): string {
-  lastStatus = text
   return text
 }
 
@@ -240,14 +241,12 @@ async function lockCheck($: EngineInterface, e: Obj, rt?: Ready): Promise<string
     const glob = globs.length ? lockedBy(file, cwd, globs) : null
     if (glob) return lockReason(file, glob)
   }
-  const accepted = await acceptanceCheck($, e, cwd, lockedBy)
-  if (accepted) return accepted
-  const owned = await ownershipCheck($, e, rt)
-  if (owned) return owned
-  const held = await releaseHold($, e)
-  if (held) return held
+  const held = await acceptanceCheck($, e, cwd, lockedBy)
+    ?? await ownershipCheck($, e, rt)
+    ?? await releaseHold($, e)
+  if (held && !overrideLets(false)) return held
   const owner = await ownerCheck($, e, cwd, await stepModel(rt, e.agentId))
-  if (owner) return owner
+  if (owner && (!overrideLets(false) || overrideSafety('project_lock', owner))) return owner
   let hide = false
   try {
     const authors = (rulesTable<Obj>('subagents') as Obj | null)?.authors
@@ -256,7 +255,7 @@ async function lockCheck($: EngineInterface, e: Obj, rt?: Ready): Promise<string
       hide = text !== null && text.length <= 65536 && hideTests(text)
     }
   } catch {}
-  return unlockGate($, e, cwd, hide)
+  return (await unlockGate($, e, cwd, hide)) ?? held ?? owner
 }
 
 async function turnEnd($: EngineInterface, e: Obj): Promise<void> {
@@ -271,8 +270,19 @@ async function turnEnd($: EngineInterface, e: Obj): Promise<void> {
   const changed = key !== lastReady
   lastReady = key
   setTurnFacts(changed ? ready.length : 0, await notesOn($))
+  await planDone($, stepsText)
   await captureTurnEnd($, { ...stepCounts(stepsText), ready }, jitDeliveryTaken())
   watchEnsureTick($)
+}
+
+async function planDone($: EngineInterface, text?: string | null): Promise<void> {
+  try {
+    const cwd = slash(String((await $.session.cwd()) ?? ''))
+    if (!cwd || (text === undefined && planDoneSeen(cwd))) return
+    const steps = JSON.parse((text === undefined ? (await readPlan($, [STEPS_FILE]))?.text : text) ?? '[]')
+    const list: unknown[] = Array.isArray(steps) ? steps : isObj(steps) && Array.isArray(steps.steps) ? steps.steps : []
+    notePlanDone(cwd, list.filter(isObj).filter((s) => stepDone(s)).map((s) => `${s.id}\n${s.text ?? s.title ?? ''}`))
+  } catch {}
 }
 
 async function nudgeTurn($: EngineInterface): Promise<void> {
@@ -290,6 +300,7 @@ export async function flowSessionStart($: EngineInterface, e: Obj, next: (e: Obj
   const done = await next(e)
   if (!isObj(e) || e.agent_id) return done
   if (e.source === 'compact' || e.source === 'clear') {
+    checkpointCompacted(e.source === 'clear')
     nudgeCompacted(Date.now())
     await nudgeSave($)
   }
@@ -317,6 +328,7 @@ export async function flowPrompt($: EngineInterface, e: Obj, rt?: Ready): Promis
       await setupCheckpoint($)
     }
     await nudgeLoad($)
+    await planDone($)
     if (PERSON_ORIGINS.includes(e.origin?.kind)) {
       nudgePrompt()
       void nudgeSave($)
@@ -390,4 +402,8 @@ export async function flowTurnEnd($: EngineInterface, e: Obj, rt?: Ready): Promi
 export function installFlow(on: any): void {
   on('tool.call', { tool: 'mcp__agent-services__checkpoint' }, async ($: EngineInterface, e: Obj) => checkpointCall($, e))
     .catch(() => ({ result: 'The checkpoint could not be recorded; carry on.' }))
+  on('tool.call', { tool: 'mcp__agent-services__task_state' }, async ($: EngineInterface, e: Obj, next: any) => jitTaskState(e, () => next(e), () => projectDir($)))
+    .catch(($: EngineInterface, e: Obj, next: any) => next(e))
+  on('prompt.attachment', async (_$: EngineInterface, e: Obj, next: any) => (planModeSeen(e), next(e)))
+    .catch(($: EngineInterface, e: Obj, next: any) => next(e))
 }

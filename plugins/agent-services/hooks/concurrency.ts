@@ -141,9 +141,17 @@ export function recentAssistantText(messages: unknown): string {
   return out.reverse().join('\n')
 }
 
+export function continuesWork(text: unknown): boolean {
+  const t = str(text)
+  if (/\b(also|additionally|in addition|one more|another|besides|then|new (?:requirement|task|feature|module|part|file|step)s?)\b/i.test(t)) return false
+  return /\b(?:continue|go on|carry on|resume|keep going|pick up|finish)\b[^.!?\n]{0,80}\b(?:remaining|the rest|left off|unfinished|interrupted|where you (?:left|stopped|were)|you (?:listed|reported|handed back)|your (?:task|work|brief|hand-?back))\b/i.test(t)
+}
+
 export function addsWork(text: unknown): boolean {
   const t = str(text).trim()
   const strong = /\b(also|additionally|in addition|one more|another (task|thing|part|requirement)|new requirement|implement|add|fix|build|change|refactor|create|extend)\b/i
+  const told = /(?:^|[.!?:;,\n]|\band\b)\s*(?:please\s+)?(?:implement|add|fix|build|change|refactor|create|extend)\b/i
+  if (continuesWork(t) && !told.test(t)) return false
   if (t.length < 400 && /\b(report|status|summary|summari[sz]e|stop|hand ?back|wrap up)\b/i.test(t)) return strong.test(t)
   if (t.length >= 200) return true
   return strong.test(t) || /\b(and then|write|update)\b/i.test(t)

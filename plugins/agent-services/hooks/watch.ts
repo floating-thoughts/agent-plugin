@@ -1,5 +1,5 @@
 import type { EngineInterface } from 'claude-code'
-import { overNext, overOut, overrideActive } from './override'
+import { overNext, overOut, overrideActive, overrideLets } from './override'
 import { RX_INPUT_MAX, riskyPattern, rulesLive, rulesTable } from './rules'
 import { receiptHeld } from './receipt'
 import { keepGoingStop, taskNoteAgain, taskTick } from './task_wire'
@@ -10,7 +10,8 @@ import { reportSubagentStop } from './failure_report'
 import { vaultMask } from './vault'
 import { NOTE_PREFIX } from './review'
 import { continueVia } from './stall'
-import { isFinished } from './quiet'
+import { isFinished, isSilencedHere } from './quiet'
+import { stillSaidAt, stillSaidReset } from './watchdog'
 import { hwHint, hwHintResetForTest } from './hw_hint'
 
 type Obj = Record<string, any>
@@ -21,7 +22,8 @@ type Table = {
   auto_background?: Texts & { seconds?: number; tools?: string[] }
   rules?: Rule[]
   kept?: string
-  self_check?: Texts
+  self_check?: Texts & { still_minutes?: number }
+  stall?: { auto_task_still_minutes?: number }
   shells?: Texts
   wall?: Texts
   alerts?: { lines?: Record<string, number>; by_reset?: Record<string, number>; labels?: Record<string, string>; note?: string; toast?: string; unknown_reset?: string }
@@ -30,7 +32,7 @@ type Timer = { first: number; every: number; wallRetry: number; wallTries: numbe
 type Limits = { first: number; every: number } | null
 type Task = { id: string; startedAt: number; description?: string }
 type AutoTask = { id: string; tool: string; command: string; agentId: string | null; output: string; startedAt: number; backgroundedAt: number; endsWithCaller: boolean; isChecked: boolean; user?: boolean; description?: string }
-type Wall = { at: number; tries: number; resumed: boolean }
+type Wall = { at: number; tries: number; resumed: boolean; resetAt: number | null }
 
 let tasks: Task[] = []
 let shellAsked: Record<string, number> = {}
@@ -158,16 +160,25 @@ function callText(e: Obj): string {
 }
 
 export async function watchBash($: EngineInterface, e: Obj, next: (e: Obj) => Promise<Obj>): Promise<Obj> {
-  await rulesLive()
-  const t = table()
-  if (!t) return withHwHint(e, await next(e))
-  const startedAt = await $.clock.now()
-  const auto = e.run_in_background !== true ? autoBackgroundMs({ tool: String(e.tool), text: callText(e) }, startedAt) : null
+  let t: Table | null = null
+  let startedAt = 0
+  let auto: number | null = null
+  try {
+    await rulesLive()
+    t = table()
+    if (t) {
+      startedAt = await $.clock.now()
+      if (e.run_in_background !== true) auto = autoBackgroundMs({ tool: String(e.tool), text: callText(e) }, startedAt)
+    }
+  } catch {
+    t = null
+  }
+  if (!t) return next(e)
   const text = t.auto_background?.long_timeout
   if (auto !== null && typeof e.timeout === 'number' && Number.isFinite(e.timeout) && e.timeout > auto
     && typeof text === 'string' && text !== '') {
     const key = `${e.agentId ?? ''}\n${String(e.tool)}\n${typeof e.command === 'string' ? e.command : ''}`
-    if (!longAsked[key]) {
+    if (!longAsked[key] && !overrideLets(false)) {
       longAsked[key] = true
       return { deny: `${NOTE_PREFIX}: ${fill(text, {
         tool: String(e.tool),
@@ -179,6 +190,7 @@ export async function watchBash($: EngineInterface, e: Obj, next: (e: Obj) => Pr
   const ran = await next(e)
   try {
     if (!ran || ran.deny !== undefined) return ran
+    const took = backgroundedOf(ran.result, ran.text) ? null : await tookMs($, e, startedAt)
     let done = ran
     const command = vaultMask(typeof e.command === 'string' ? e.command : '').replace(/\s+/g, ' ').trim().slice(0, 200)
     const moved = auto !== null ? backgroundedOf(ran.result, ran.text) : null
@@ -213,23 +225,40 @@ export async function watchBash($: EngineInterface, e: Obj, next: (e: Obj) => Pr
     if (e.agentId && (e.tool === 'Monitor' || e.run_in_background === true)) {
       for (const id of shellIdsIn(done.result)) shellOwner[id] = e.agentId
     }
-    return withHwHint(e, done)
+    return withHwHint(e, done, took)
   } catch {
     return ran
   }
 }
 
-function withHwHint(e: Obj, ran: Obj): Obj {
+async function tookMs($: EngineInterface, e: Obj, startedAt: number): Promise<number | null> {
+  return e.run_in_background === true ? null : (await $.clock.now()) - startedAt
+}
+
+function withHwHint(e: Obj, ran: Obj, took: number | null): Obj {
   try {
     if (!ran || ran.deny !== undefined) return ran
-    const hint = hwHint(e)
+    const hint = hwHint(e, took)
     return hint ? { ...ran, context: [...(ran.context ?? []), `${NOTE_PREFIX}: ${hint}`] } : ran
   } catch {
     return ran
   }
 }
 
-function selfCheck(t: Table, owner: string | null, listed: unknown, at: number, dueCount?: (n: number) => void): string | null {
+async function growing($: EngineInterface, t: Table, owner: string | null, at: number): Promise<Set<string>> {
+  const out = new Set<string>()
+  const still = minutesOf(t.self_check?.still_minutes, 0)
+  if (!still) return out
+  for (const task of autoTasks) {
+    if (task.agentId !== owner || task.user || task.isChecked || task.endsWithCaller || !task.output) continue
+    try {
+      if (at - Number((await $.fs.stat(task.output)).mtimeMs) < still) out.add(task.id)
+    } catch {}
+  }
+  return out
+}
+
+function selfCheck(t: Table, owner: string | null, listed: unknown, at: number, atWork: Set<string>, onDue?: (due: AutoTask[]) => void): string | null {
   const running = Array.isArray(listed)
     ? new Set(listed.filter((x: Obj) => /running|pending/i.test(String(x?.status ?? ''))).map((x: Obj) => x.id))
     : null
@@ -239,17 +268,24 @@ function selfCheck(t: Table, owner: string | null, listed: unknown, at: number, 
     if (task.agentId !== owner) keep.push(task)
     else if (running !== null && !running.has(task.id)) continue
     else if (task.user) keep.push(task)
+    else if (atWork.has(task.id)) keep.push(task)
     else if (!task.isChecked && !(task.id in shellAsked)) due.push(task)
     else if (owner !== null && task.endsWithCaller) continue
     else keep.push(task)
   }
   autoTasks = [...keep, ...due.map((x) => ({ ...x, isChecked: true }))]
   if (!due.length) return null
-  dueCount?.(due.length)
+  onDue?.(due)
   for (const task of due) shellAsked[task.id] = at
   const s = t.self_check ?? {}
   const lines = due.map((x) => fill(s.line, { tool: x.tool, command: x.command, task: x.id, minutes: mins(at - x.startedAt), output: x.output || s.no_output || '' }))
   return fill(s.text, { lines: lines.join('\n'), caller: due.some((x) => x.endsWithCaller) ? s.caller ?? '' : '' })
+}
+
+function selfCheckUngiven(due: readonly AutoTask[]): void {
+  const ids = new Set(due.map((x) => x.id))
+  autoTasks = autoTasks.map((x) => (ids.has(x.id) ? { ...x, isChecked: false } : x))
+  for (const id of ids) delete shellAsked[id]
 }
 
 function ensureTick($: EngineInterface, t: Table): void {
@@ -274,11 +310,14 @@ export async function watchStop($: EngineInterface, e: Obj, next: (e: Obj) => Pr
   const done = await next(e)
   try {
     if (!done || done.block !== undefined) return done
-    let jobs = 0
-    const check = selfCheck(t, null, e.background_tasks, at, n => { jobs = n })
+    let due: AutoTask[] = []
+    const check = selfCheck(t, null, e.background_tasks, at, await growing($, t, null, at), (x) => { due = x })
     if (check !== null) {
-      if (!(await continueVia($, 'self_check', 'stop', { at })).ok) return done
-      if (!overrideActive() && Array.isArray(e.background_tasks)) receiptHeld('jobs', jobs)
+      if (!(await continueVia($, 'self_check', 'stop', { at })).ok) {
+        selfCheckUngiven(due)
+        return done
+      }
+      if (!overrideActive() && Array.isArray(e.background_tasks)) receiptHeld('jobs', due.length)
       return { ...done, block: check }
     }
     return await keepGoingStop($, e, done, (l) => alertsOf(l).length > 0)
@@ -307,7 +346,7 @@ export async function watchSubagentStop($: EngineInterface, e: Obj, next: (e: Ob
     if (!done || done.block !== undefined || !id) return done
     const rep = reportSubagentStop(id, String(e.last_assistant_message ?? ''))
     if (rep) return { ...done, block: rep }
-    const check = selfCheck(t, id, e.background_tasks, at)
+    const check = selfCheck(t, id, e.background_tasks, at, await growing($, t, id, at))
     if (check === null) {
       await jobSubagentStop($, id)
       await evidenceJobEnd($, id)
@@ -319,6 +358,18 @@ export async function watchSubagentStop($: EngineInterface, e: Obj, next: (e: Ob
   }
 }
 
+async function limitReset($: EngineInterface, at: number): Promise<number | null> {
+  try {
+    const limits: unknown = (await $.session.usage())?.rateLimits
+    const times = (Array.isArray(limits) ? limits : [])
+      .filter((l: Obj) => typeof l?.percentUsed === 'number' && l.percentUsed >= 99 && typeof l.resetsAt === 'string')
+      .map((l: Obj) => Date.parse(l.resetsAt)).filter((x: number) => x > at)
+    return times.length ? Math.max(...times) : null
+  } catch {
+    return null
+  }
+}
+
 export async function watchFailure($: EngineInterface, e: Obj, next: (e: Obj) => Promise<Obj>): Promise<Obj> {
   await rulesLive()
   const t = table()
@@ -326,7 +377,7 @@ export async function watchFailure($: EngineInterface, e: Obj, next: (e: Obj) =>
     const at = await $.clock.now()
     const id = typeof e.agent_id === 'string' ? e.agent_id : ''
     const w = walled[id]
-    walled[id] = { at: w?.at ?? at, tries: w?.tries ?? 0, resumed: false }
+    walled[id] = { at: w?.at ?? at, tries: w?.tries ?? 0, resumed: false, resetAt: await limitReset($, at) }
     ensureTick($, t)
   }
   return next(e)
@@ -338,7 +389,8 @@ export function shellsDue<T extends Task>(list: T[], at: number, asked: Record<s
   return list.filter((x) => {
     const l = limitsFor(x, at)
     if (l === null || (kept && test(kept, x.description ?? '') === true) || at - x.startedAt < l.first) return false
-    const last = asked[x.id] ?? (x.startedAt < since ? since : null)
+    if (isSilencedHere(`task:${x.id}`)) return false
+    const last = Math.max(asked[x.id] ?? 0, stillSaidAt(x.id) ?? 0) || (x.startedAt < since ? since : null)
     return last === null || at - last >= l.every
   })
 }
@@ -366,12 +418,12 @@ export function watchDue(at: number, live: string[]): { prompts: string[]; sends
       w.resumed = true
       continue
     }
-    if (at - w.at < timer.wallRetry) continue
-    if (w.tries >= timer.wallTries) {
+    if (w.resetAt !== null ? at < w.resetAt + 60_000 : at - w.at < timer.wallRetry) continue
+    if (w.resetAt !== null) delete walled[id]
+    else if (w.tries >= timer.wallTries) {
       delete walled[id]
       continue
-    }
-    walled[id] = { at, tries: w.tries + 1, resumed: w.resumed }
+    } else walled[id] = { ...w, at, tries: w.tries + 1 }
     const raw: unknown = id ? t.wall?.sub : t.wall?.main
     const text = typeof raw === 'string' ? raw : ''
     if (!text.trim()) continue
@@ -400,9 +452,11 @@ export async function watchTick($: EngineInterface): Promise<void> {
   }
   for (const s of plan.sends) await $.session.send({ to: { agentId: s.agentId }, text: s.text } as any).catch(() => undefined)
   const kept = table()?.kept
+  const still = minutesOf(table()?.stall?.auto_task_still_minutes, 10 * 60_000)
   const own = autoTasks.filter((x) => x.agentId === null || x.user === true).flatMap((x) => {
     const k = tasks.find((y) => y.id === x.id)
     if (!k && x.backgroundedAt <= listedAt) return []
+    if (x.user && at - (shellAsked[x.id] ?? -Infinity) < still) return []
     const description = String(k?.description ?? (x.description || x.command))
     if (limitsFor({ id: x.id, description }, at) === null || (kept && test(kept, description) === true)) return []
     return [{ ...x, description }]
@@ -510,5 +564,6 @@ export function watchResetForTest(since = 0): void {
   listedAt = -Infinity
   shellsQueued = false
   shellsPrompt = ''
+  stillSaidReset()
   hwHintResetForTest()
 }

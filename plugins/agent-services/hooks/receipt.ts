@@ -1,7 +1,7 @@
 import type { KV } from './store'
 import { KEEP_DAYS, localDay, RECEIPT_PREFIX, sessionKey } from './counters'
 import { plusDays } from './pyfmt'
-import { cheaper } from './summary'
+import { cheaper, riskyBlocked } from './summary'
 import { isRemoved } from './remove'
 import { overheadTokens, runSaving } from './local_savings'
 import { onFinished } from './quiet'
@@ -82,6 +82,7 @@ function append(row: Fact, copies = 1): Run | null {
 }
 
 export function receiptEvent(kind: 'risky' | 'repeat' | 'restored', count = 1): void {
+  if (kind === 'risky') riskyBlocked(count)
   append([Date.now(), kind, 1], count)
 }
 

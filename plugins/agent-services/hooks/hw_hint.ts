@@ -14,6 +14,11 @@ function matches(pattern: unknown, text: string): boolean {
   }
 }
 
+function withoutBodies(command: string): string {
+  return command.replace(/<<-?\s*(['"]?)([A-Za-z_]\w*)\1([^\n]*)\n[\s\S]*?(?:\n\s*\2[ \t]*(?=\r?\n|$)|$)/g, ' $3 ')
+    .replace(/@(['"])\r?\n[\s\S]*?\n\1@/g, ' ')
+}
+
 function skipped(prefix: unknown, description: unknown): boolean {
   if (typeof prefix !== 'string' || prefix === '' || typeof description !== 'string') return false
   const d = description.trim()
@@ -26,15 +31,18 @@ export function hwKind(e: Obj): string | null {
   const command = typeof e.command === 'string' ? e.command : ''
   if (command === '' || skipped(part.skip_prefix, e.description)) return null
   if (matches(part.parallel_markers, command)) return null
+  const line = withoutBodies(command)
   const kinds = Array.isArray(part.kinds) ? part.kinds : []
   for (const k of kinds) {
     const row = (k ?? {}) as Obj
-    if (typeof row.kind === 'string' && row.kind !== '' && matches(row.pattern, command)) return row.kind
+    if (typeof row.kind === 'string' && row.kind !== '' && matches(row.pattern, line)) return row.kind
   }
   return null
 }
 
-export function hwHint(e: Obj): string | null {
+export function hwHint(e: Obj, took: number | null): string | null {
+  const least = workflowPart('hw_hint')?.min_seconds
+  if (took !== null && typeof least === 'number' && took < least * 1000) return null
   const kind = hwKind(e)
   if (kind === null) return null
   const key = `${typeof e.agentId === 'string' ? e.agentId : ''}\n${kind}`

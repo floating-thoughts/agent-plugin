@@ -1,14 +1,17 @@
 import type { EngineInterface } from 'claude-code'
 import { commandsOf, programBase, programWords, shellLine, splitOutsideQuotes } from './cmdguard'
 import { b64Encode, sha256Hex, utf8 } from './e2e'
-import { engineDirs } from './engine_env'
+import { dataDir, engineDirs } from './engine_env'
 import { joinPath, normpath, normPath } from './paths'
 import { NOTE_PREFIX, SUGGESTION_PREFIX } from './review'
 import { RX_INPUT_MAX, riskyPattern, rulesTable } from './rules'
+import { sealedDeny } from './sealed_deny'
+import { bracePaths } from './shell_parse'
 
 export const BACKUP_DAYS = 5
 export const BACKUP_ONE_MAX = 1024 ** 3
 export const BACKUP_TOTAL_MAX = 10 * 1024 ** 3
+const HELPER_TIMEOUT_MS = 60_000
 
 type Obj = Record<string, any>
 type Kind = 'file' | 'dir'
@@ -16,13 +19,23 @@ type GitKind = 'clean' | 'reset' | 'checkout' | 'restore' | 'switch'
 type Target = { path: string; op: string; into?: string[] }
 type GitTarget = { kind: GitKind; dir: string; args: string[] }
 type FindTarget = { dir: string; args: string[] }
-type Plan = { targets: Target[]; git: GitTarget[]; find?: FindTarget[]; unresolved: string[] }
+type GlobTarget = { path: string; op: string; word: string; dots: boolean }
+type Plan = {
+  targets: Target[]; git: GitTarget[]; find?: FindTarget[]; unresolved: string[]
+  globs?: GlobTarget[]
+  held?: string[]
+}
+type Places = { tmp?: string; tmpdir?: string }
+type Value = string | null
+type Scope = { dirs: Value[]; old: Value[]; stack: Value[][]; vars: Map<string, Value[]> }
 type Entry = { path: string; root: string; at: number; bytes: number; files: number; kind: Kind; verified: 'sha256'; permanent: boolean; op: string }
 type Index = { version: 1; entries: Record<string, Entry> }
 type Report = { deny?: string; notes: string[] }
+type Failed = { path: string; why: string }
 type JobResult = { ok?: boolean; exists?: boolean; kind?: Kind; files?: number; bytes?: number; why?: string; aside?: boolean; paths?: string[] }
 type Measured = Target & { kind: Kind; files: number; bytes: number }
 type Lease = { path: string; token: string; done: () => void }
+type Child = { token?: any; text: string; answered: boolean; off: boolean }
 
 let limits = { one: BACKUP_ONE_MAX, total: BACKUP_TOTAL_MAX, days: BACKUP_DAYS }
 let refused = new Map<string, number>()
@@ -258,7 +271,7 @@ function gitForce(args: string[]): boolean {
   return args.some((word) => /^(?:--force|--discard-changes|-[dfmq]*f[dfmq]*)$/.test(word))
 }
 
-function planGit(args: string[], cwd: string | null, home: string, windows: boolean, powershell: boolean, plan: Plan): void {
+function planGit(args: string[], cwd: string | null, home: string, windows: boolean, powershell: boolean, plan: Plan): boolean {
   let dir = cwd
   let at = 0
   const unknown: string[] = []
@@ -286,13 +299,14 @@ function planGit(args: string[], cwd: string | null, home: string, windows: bool
     (kind === 'switch' && gitForce(flags)) ||
     (kind === 'restore' && (!flags.some((x) => /^--staged(?:-only)?$|^-[SW]*S[SW]*$/.test(x)) ||
       flags.some((x) => /^--worktree$|^-[SW]*W[SW]*$/.test(x))))
-  if (!covered) return
+  if (!covered) return false
+  const sure = kind !== 'checkout' || gitForce(flags) || endFlags >= 0
   if (flags.some((word) => /^--(?:pathspec-from-file|recurse-submodules)(?:=|$)/.test(word))) unknown.push(`git ${kind}`)
   if (!dir || unknown.length) {
     plan.unresolved.push(...(unknown.length ? unknown : [`git ${kind}`]))
-    return
+    return sure
   }
-  if (kind === 'clean' && flags.some((w) => w === '--dry-run' || /^-[dfiqxX]*n[dfiqxX]*$/.test(w))) return
+  if (kind === 'clean' && flags.some((w) => w === '--dry-run' || /^-[dfiqxX]*n[dfiqxX]*$/.test(w))) return false
   const dynamic = tail.filter((word, i) => {
     if (/[$%`]/.test(word)) return true
     if (!/[*?\[]/.test(word)) return false
@@ -301,33 +315,321 @@ function planGit(args: string[], cwd: string | null, home: string, windows: bool
   })
   if (dynamic.length) plan.unresolved.push(...dynamic)
   else plan.git.push({ kind: kind as GitKind, dir, args: words })
+  return sure
 }
 
-export function backupPlan(tool: string, command: string, cwd: string, home: string, windows: boolean, extra: readonly RegExp[] = []): Plan {
+const GLOBS = '*?['
+const MARKS = '\ue020\ue021\ue022'
+const FRESH = '\ue023'
+const EXPAND_MAX = 200
+const OPEN = '\ue010'
+const CLOSE = '\ue011'
+
+const mark = (text: string): string => text.replace(/[*?[]/g, (c) => MARKS[GLOBS.indexOf(c)]!)
+const unmark = (text: string): string => text.replace(/[\ue020-\ue022]/g, (c) => GLOBS[MARKS.indexOf(c)]!)
+const unique = <T>(list: T[]): T[] => [...new Set(list)]
+
+function expandWord(word: string, shell: 'bash' | 'powershell' | 'cmd', home: string, lookup: (name: string) => Value[], assign = false): Value[] {
+  const bash = shell === 'bash'
+  if (bash && !assign && /\{[^{}]*(?:,|\.\.)[^{}]*\}/.test(word)) {
+    if (/\$\{|\{[^}]*["'\\][^}]*\}|(["'])[^"']*[{}][^"']*\1/.test(word)) return [null]
+    const words: string[] = []
+    for (const one of bracePaths(word)) if (words.push(one) > EXPAND_MAX) return [null]
+    if (words.length > 1) return words.flatMap((one) => expandWord(one, shell, home, lookup))
+  }
+  if (!bash && /%[^%]+%/.test(word)) return [null]
+  const alone = bash && !assign ? /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$/.exec(word) : null
+  if (alone) {
+    return lookup(alone[1] ?? alone[2]!).flatMap((value): Value[] => value === null ? [null] : value.split(/\s+/).filter(Boolean).map(mark))
+  }
+  if (!bash && /^["']~(?:[\\/]|["']$)/.test(word)) {
+    return home ? expandWord(word[0] + word.slice(2), shell, home, lookup, assign).map((value) => value === null ? null : home + value) : [null]
+  }
+  let out = ['']
+  let unknown = false
+  let quote = ''
+  const emit = (text: string) => { out = out.map((have) => have + text) }
+  for (let i = 0; i < word.length; i++) {
+    const c = word[i]!
+    const next = word[i + 1]
+    if (quote === "'") {
+      if (c !== "'") emit(bash || assign ? c : mark(c))
+      else if (!bash && next === "'") { emit("'"); i++ }
+      else quote = ''
+    } else if (c === '\\' && bash) {
+      if (next === undefined) return [null]
+      if (quote && !/["\\$`\n]/.test(next)) emit(c)
+      else { emit(next); i++ }
+    } else if (c === '`' && shell === 'powershell') {
+      if (next === undefined || /[0abefnrtuv]/.test(next)) return [null]
+      emit(next)
+      i++
+    } else if (c === '"' || (c === "'" && !quote && shell !== 'cmd')) quote = quote ? '' : c
+    else if (c === '`' && bash) return [null]
+    else if (c === '$' && shell !== 'cmd') {
+      const rest = word.slice(i)
+      const match = bash ? /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*)|(\(pwd\)))/.exec(rest)
+        : /^\$(?:\{((?:\w+:)?\w+)\}|((?:(?:env|script|global|local|private):)?\w+))/i.exec(rest)
+      if (!match) return [null]
+      i += match[0].length - 1
+      if (!bash && (word[i + 1] === ':' || (!quote && /[.[(]/.test(word[i + 1] ?? '')))) return [null]
+      const known: string[] = []
+      for (const value of lookup(match[1] ?? match[2] ?? 'PWD')) {
+        if (value === null || (bash && !quote && !assign && /\s/.test(value))) unknown = true
+        else known.push(assign || (bash && quote) ? value : mark(value))
+      }
+      if (out.length * known.length > EXPAND_MAX) return [null]
+      out = out.flatMap((have) => known.map((value) => have + value))
+    } else if (c === '~' && i === 0) {
+      if (!home || (next !== undefined && next !== '/' && next !== '\\')) return [null]
+      emit(home)
+    } else emit(GLOBS.includes(c) && !assign && !(bash && quote) ? mark(c) : c)
+  }
+  if (quote) return [null]
+  return unknown ? [...out, null] : out
+}
+
+function psBlocks(text: string): string[] {
+  const parts: string[] = []
+  let from = 0
+  let quote = ''
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!
+    if (c === '`' && quote !== "'") i++
+    else if (quote) { if (c === quote) quote = '' }
+    else if (c === '"' || c === "'") quote = c
+    else if (c === '$' && text[i + 1] === '{') i = Math.max(i, text.indexOf('}', i))
+    else if (c === '{' || c === '}') {
+      parts.push(text.slice(from, i), c === '{' ? 'open' : 'close')
+      from = i + 1
+    }
+  }
+  return [...parts, text.slice(from)]
+}
+
+type Step = { event?: 'open' | 'close' | 'else' | 'case' | '(' | ')'; text?: string; link?: '&&' | '||' }
+
+function stepsOf(command: string, powershell: boolean): Step[] {
+  const mode = { powershell }
+  const marked = splitOutsideQuotes(command, powershell ? /(&&|\|\|)/
+    : /(\(\((?:[^()]|\([^()]*\))*\)\)|(?<!(?:^|[\n;&|{(]|\b(?:if|while|until|then|do|else|elif))[ \t]*)[!?*+@]\([^()]*\)|&&|\|\||[()])/, mode)
+    .map((part, i) => {
+      if (!(i % 2)) return part
+      if (part === '&&') return '&&\ue012'
+      if (part === '||') return '||\ue013'
+      if (part.length === 1) return `\n${part === '(' ? OPEN : CLOSE}\n`
+      const inner = part.replace(/["']/g, '')
+      return part.startsWith('((') ? ` let "${inner.slice(2, -2)}"` : `"$${inner}"`
+    }).join('')
+  const steps: Step[] = []
+  let link: Step['link']
+  for (const one of commandsOf(marked, mode)) {
+    let text = one
+    if (/^[\ue012\ue013]/.test(text)) {
+      link = text[0] === '\ue012' ? '&&' : '||'
+      text = text.slice(1).trim()
+      if (!text) continue
+    }
+    const from = steps.length
+    if (powershell) {
+      steps.push(...psBlocks(text).flatMap((part, i): Step[] =>
+        i % 2 ? [{ event: part as 'open' | 'close' }] : part.trim() ? [{ text: part.trim().replace(/^return\s+/i, '') }] : []))
+    } else if (text === OPEN || text === CLOSE) steps.push({ event: text === OPEN ? '(' : ')' })
+    else {
+      for (;;) {
+        const word = /^(?:function\s+[^\s{]+|then|do|else|elif|if|while|until|fi|done|esac|coproc|[!{}])(?=\s|$)/.exec(text)?.[0]
+        if (!word) break
+        text = text.slice(word.length).trim()
+        if (/^(?:if|while|until|\{)$/.test(word)) steps.push({ event: 'open' })
+        else if (/^(?:else|elif)$/.test(word)) steps.push({ event: 'else' })
+        else if (/^(?:fi|done|esac|\})$/.test(word)) steps.push({ event: 'close' })
+      }
+      if (/^(?:for|select)\s/.test(text)) steps.push({ event: 'open' })
+      else if (/^case\s/.test(text)) steps.push({ event: 'case' })
+      if (text) steps.push({ text })
+    }
+    if (link && steps.length > from) {
+      steps[from]!.link = link
+      link = undefined
+    }
+  }
+  return steps
+}
+
+const cloneScope = (scope: Scope): Scope => ({ ...scope, stack: [...scope.stack], vars: new Map(scope.vars) })
+
+function joinScopes(scopes: Scope[]): Scope {
+  const vars = new Map<string, Value[]>()
+  for (const name of new Set(scopes.flatMap((scope) => [...scope.vars.keys()]))) {
+    const values = unique(scopes.flatMap((scope) => scope.vars.get(name) ?? [null]))
+    vars.set(name, values.length > EXPAND_MAX ? [null] : values)
+  }
+  const dirs = unique(scopes.flatMap((scope) => scope.dirs))
+  return {
+    dirs: dirs.length > 8 ? [...dirs.slice(0, 8), null] : dirs, old: unique(scopes.flatMap((scope) => scope.old)),
+    stack: scopes.at(-1)!.stack, vars,
+  }
+}
+
+function assignVars(text: string, scope: Scope, powershell: boolean, expand: (word: string, assign?: boolean) => Value[]): boolean {
+  const mode = { powershell }
+  const forget = (names: Iterable<string>) => { for (const name of names) scope.vars.set(name, [null]) }
+  if (powershell) {
+    const key = (name: string) => name.toLowerCase().replace(/^(?:script|global|local|private):/, '')
+    if (/(?:^|\|\s*)(?:\.\s|(?:iex|invoke-expression)\b)/i.test(text)) forget(scope.vars.keys())
+    if (/(?:^|\|\s*)(?:(?:set|new|clear|remove)-variable|sv|nv|clv|rv)\s/i.test(text)) forget((text.match(/\w+/g) ?? []).map(key))
+    for (const m of text.matchAll(/(?:\s-(?:(?:out|error|warning|information|pipeline)?variable|[oewip]v)[\s:]+["']?\+?|\[ref\]\s*\$)((?:\w+:)?\w+)/gi)) forget([key(m[1]!)])
+    const list = (words: string) => splitOutsideQuotes(words, /,/, mode).map((word) => word.trim())
+      .flatMap((word): Value[] => /^(?:"[^"]*"|'[^']*'|\$[\w:]+|\$\{[\w:]+\})$/.test(word) ? expand(word, true) : [null])
+    const each = /^\$(\w+)\s+in\s+(.*)$/is.exec(text)
+    if (each) { scope.vars.set(each[1]!.toLowerCase(), list(each[2]!)); return true }
+    const set = /^(?:\[[\w.[\]]+\]\s*)?\$((?:\w+:)?\w+)\s*([-+*/%]?)=\s*(.*)$/s.exec(text)
+    if (!set) {
+      const changed = /^(?:\+\+|--)\s*\$[\w:]+|^(?:\$[\w:]+[\s,]*)+(?=\+\+|--|\?\?=|=)/.exec(text)
+      if (changed) forget((changed[0].match(/[\w:]+/g) ?? []).map(key))
+      return false
+    }
+    scope.vars.set(key(set[1]!), set[2] ? [null] : list(set[3]!))
+    return !/^[&A-Za-z]/.test(set[3]!)
+  }
+  const loop = /^(?:for|select)\s+(\w+)(?:\s+in(?:\s+(.*))?)?$/s.exec(text)
+  if (loop) {
+    const all = /\sin(?:\s|$)/.test(text)
+    const values = all ? splitOutsideQuotes(loop[2] ?? '', /\s+/, mode).filter(Boolean).flatMap((word) => expand(word)) : [null]
+    scope.vars.set(loop[1]!, values.length > EXPAND_MAX ? [null] : values)
+    return true
+  }
+  if (/^(?:for\s+)?let\s/.test(text)) {
+    if (/\+\+|--|<<=|>>=|[^=<>!]=[^=]/.test(text)) forget(text.match(/\b[A-Za-z_]\w*/g) ?? [])
+    return false
+  }
+  const assignment = /^([A-Za-z_]\w*)(\+?)=(.*)$/s
+  const words = splitOutsideQuotes(text, /\s+/, mode).filter(Boolean)
+  const first = words.find((word) => !assignment.test(word)) ?? ''
+  if (/^(?:eval|source|\.)$/.test(first)) forget(scope.vars.keys())
+  if (/^(?:read|unset|mapfile|readarray|getopts|printf)$/.test(first)) {
+    forget(words.filter((word) => /^[A-Za-z_]\w*$/.test(word)))
+    return false
+  }
+  const declared = /^(?:export|local|declare|readonly|typeset)$/.test(first)
+  if (!declared && !words.every((word) => assignment.test(word))) return false
+  for (const word of words) {
+    const set = assignment.exec(word)
+    if (set) scope.vars.set(set[1]!, set[2] ? [null] : /^"?\$\(\s*mktemp\b[^;|&)]*\)"?$/.test(set[3]!) ? [FRESH] : expand(set[3]!, true))
+  }
+  return true
+}
+
+function blockScope(steps: Step[], at: number, scope: Scope, powershell: boolean): Scope {
+  const inside = cloneScope(scope)
+  let depth = 0
+  for (const [i, { event, text }] of steps.slice(at + 1).entries()) {
+    if (event === 'open' || event === 'case') depth++
+    else if (event === 'close' && depth-- === 0) break
+    if (text && (i || !/^(?:for|select)\s/.test(text))) assignVars(text, inside, powershell, () => [null])
+  }
+  for (const [name, values] of inside.vars) if (values !== scope.vars.get(name)) inside.vars.set(name, [null])
+  return inside
+}
+
+export function backupPlan(tool: string, command: string, cwd: string, home: string, windows: boolean, extra: readonly RegExp[] = [], places?: Places): Plan {
   const plan: Plan = { targets: [], git: [], unresolved: [] }
   try {
     const userHome = absolute(home, null, '', windows, false) ?? ''
-    let dir = absolute(cwd, null, userHome, windows, false)
-    const dirs: (string | null)[] = []
+    let scope: Scope = { dirs: [absolute(cwd, null, userHome, windows, false)], old: [null], stack: [], vars: new Map() }
+    const blocks: { kind: 'block' | 'case' | 'subshell'; before: Scope; ends: Scope[]; chain?: Scope }[] = []
     const powershell = tool.toLowerCase() === 'powershell'
     const mode = { powershell }
-    for (const one of commandsOf(command, mode)) {
-      for (const stage of splitOutsideQuotes(one, /(?<!>)\|/, mode)) {
+    const lookup = (raw: string): Value[] => {
+      const name = powershell ? raw.toLowerCase().replace(/^(?:script|global|local|private):/, '') : raw
+      const own = scope.vars.get(name)
+      if (own) return own
+      if (name === (powershell ? 'pwd' : 'PWD')) return scope.dirs
+      if (powershell ? /^(?:home|env:home|env:userprofile)$/.test(name) : name === 'HOME') return [userHome || null]
+      if (powershell && name === 'null') return [FRESH]
+      if (windows && (powershell ? /^env:te?mp$/ : /^TE?MP$/).test(name)) return [places?.tmp || null]
+      return [(!powershell && name === 'TMPDIR' && places?.tmpdir) || null]
+    }
+    const hold = (word: string) => {
+      plan.unresolved.push(word)
+      if (places) (plan.held ??= []).push(word)
+    }
+    const expand = (word: string, assign = false) => expandWord(word, powershell ? 'powershell' : 'bash', userHome, lookup, assign)
+    let filled = false
+    const nothingIn = (value: string) => powershell ? value === FRESH : !filled && value.startsWith(FRESH) && !value.includes('..')
+    let wild = false
+    let chain: Scope | undefined
+    let previous: Step = {}
+    const steps = stepsOf(command, powershell)
+    for (const [at, step] of steps.entries()) {
+      if (chain && (step.link !== '&&' || previous.link === '||')) {
+        scope = joinScopes([chain, scope])
+        chain = undefined
+      }
+      const follows = step.link === '&&' && /^(?:(?:cd|pushd|mkdir|export|set)(?:\s|$)|\$?\w+\s*=)/.test(previous.text ?? '')
+      if (step.link && !follows) chain ??= cloneScope(scope)
+      previous = step
+      const top = blocks.at(-1)
+      if (step.event) {
+        if (step.event === 'open' || step.event === 'case' || step.event === '(') {
+          blocks.push({ kind: step.event === 'open' ? 'block' : step.event === '(' ? 'subshell' : 'case', before: cloneScope(scope), ends: [], chain })
+          chain = undefined
+          if (step.event === 'open') scope = blockScope(steps, at, scope, powershell)
+        } else if (top?.kind === 'subshell') {
+          if (step.event === ')') { blocks.pop(); scope = top.before; chain = top.chain }
+        } else if (top && step.event === 'close') {
+          blocks.pop()
+          chain = top.chain
+          scope = joinScopes([top.before, ...top.ends, scope])
+        } else if (top && (step.event === 'else' || top.kind === 'case')) {
+          top.ends.push(scope)
+          scope = cloneScope(top.before)
+        }
+        continue
+      }
+      let one = step.text!
+      if (!powershell && /^shopt\s.*-\w*s\s.*\b(?:dotglob|extglob|globstar)\b/.test(one)) wild = true
+      if (assignVars(one, scope, powershell, expand)) continue
+      if (powershell) one = one.replace(/^(?:\[[\w.[\]]+\]\s*)?\$[\w:]+\s*=\s*/, '')
+      for (const [at, stage] of splitOutsideQuotes(one, /(?<!>)\|/, mode).entries()) {
         const parsed = redirectsOf(stage, powershell)
         let raw = programWords(parsed.command, mode)
         let name = unquote(raw[0] ?? '')
         let program = programBase(name)
         const cmd = program === 'cmd'
-        const resolve = (word: string) => {
-          const path = absolute(word, dir, userHome, windows, true, powershell || cmd)
-          if (!path) plan.unresolved.push(word)
-          return path
+        const spots = (word: string): Value[] => {
+          if (powershell && /^["']?(?:(?:env|variable|alias|function|hkcu|hklm|cert|wsman):(?!:)|registry::)/i.test(word)) return [FRESH]
+          return unique(expandWord(word, cmd ? 'cmd' : powershell ? 'powershell' : 'bash', userHome, lookup).flatMap((value): Value[] => {
+            if (value === null) return [null]
+            if (/^\/dev\/(?:null|zero|full|tty|std(?:in|out|err)|fd\/\d+)$/.test(value) || (windows && /^nul$/i.test(value))) return [FRESH]
+            if (value.includes(FRESH)) return [nothingIn(value) ? FRESH : null]
+            if (windows && /[*?]/.test(value)) return [null]
+            const text = windows && !powershell && !cmd && places?.tmp ? value.replace(/^\/tmp(?=\/|$)/, () => places.tmp!) : value
+            return scope.dirs.map((dir) => dir === FRESH && nothingIn(FRESH) && !/^[\\/]|:|\.\./.test(text) ? FRESH
+              : absolute(text, dir === FRESH ? null : dir, userHome, windows, false))
+          }))
+        }
+        const resolve = (word: string, op = ''): string[] => {
+          const paths: string[] = []
+          const remove = op === 'rm' || op === 'served'
+          let known = true
+          for (const path of spots(word)) {
+            if (path === FRESH) continue
+            if (path !== null && !/[\ue020-\ue022]/.test(path)) paths.push(path)
+            else if (path === null || !places || !remove || wild) known = false
+            else {
+              (plan.globs ??= []).push({ path, op, word, dots: powershell || cmd })
+              if (!windows || !/[\ue020\ue021]/.test(path)) paths.push(unmark(path))
+            }
+          }
+          if (!known) {
+            if (op === 'rm') hold(word)
+            else plan.unresolved.push(word)
+          }
+          return unique(paths)
         }
         const add = (words: string[], op: string) => {
-          for (const word of words) {
-            const path = resolve(word)
-            if (path) plan.targets.push({ path, op })
-          }
+          for (const word of words) for (const path of resolve(word, op)) plan.targets.push({ path, op })
         }
         add(parsed.redirects, 'redirect')
         if (cmd) {
@@ -343,6 +645,13 @@ export function backupPlan(tool: string, command: string, cwd: string, home: str
             continue
           }
           if (!/^(?:del|erase|rd|rmdir|move)$/.test(program)) continue
+        } else if (!powershell && /^(?:timeout|nice|ionice|stdbuf|setsid|doas|builtin|chronic|busybox|-.*)$/.test(program)) {
+          const inner = raw.findIndex((word, i) => i > 0 && /^(?:rm|rmdir|mv|cp|sed|git|find|xargs|bash|sh)$/.test(programBase(unquote(word))))
+          if (inner > 0) {
+            raw = raw.slice(inner)
+            name = unquote(raw[0]!)
+            program = programBase(name)
+          }
         }
         const args = raw.slice(1)
         if (/\.(?:ps1|sh|cmd|bat)$/i.test(name)) {
@@ -356,21 +665,40 @@ export function backupPlan(tool: string, command: string, cwd: string, home: str
           continue
         }
         if (program === 'cd' || program === 'set-location' || program === 'sl' || program === 'pushd' || program === 'push-location') {
-          const path = operands(args, { powershell })[0]
-          if (program.startsWith('push')) dirs.push(dir)
-          dir = path ? resolve(path) : userHome || null
+          const path = args[0] === '-' ? '-' : operands(args, { powershell })[0]
+          const before = scope.dirs
+          if (program.startsWith('push')) scope.stack.push(before)
+          if (path === '-') scope.dirs = scope.old
+          else if (path) {
+            const dirs = unique(spots(path).map((dir) => dir === null || /[\ue020-\ue022]/.test(dir) || (powershell && dir === FRESH) ? null : dir))
+            scope.dirs = dirs.length ? dirs : [null]
+          } else scope.dirs = [userHome || null]
+          scope.old = before
           continue
         }
         if (program === 'popd' || program === 'pop-location') {
-          dir = dirs.pop() ?? null
+          scope.dirs = scope.stack.pop() ?? [null]
           continue
         }
-        if (program === 'git') {
-          planGit(args, dir, userHome, windows, powershell, plan)
-          continue
-        }
-        if (program === 'find') {
-          planFind(args, dir, userHome, windows, powershell, plan)
+        if (program === 'git' || program === 'find') {
+          let fresh = false
+          const known = args.map((word, i) => {
+            if (!word.includes('$')) return word
+            const [value, more] = expand(word)
+            if (value && !powershell && nothingIn(value) &&
+              (program === 'git' ? args[i - 1] === '-C' : !i && /^[-!\\]/.test(args[1] ?? '-'))) fresh = true
+            return value == null || more !== undefined || /['\ue020-\ue023]/.test(value) ? word : `'${value}'`
+          })
+          if (fresh) continue
+          const already = plan.unresolved.length
+          let sure = program === 'find'
+          for (const dir of scope.dirs) {
+            if (dir === FRESH && nothingIn(FRESH) && !known.some((word) => /^-C$|^["']?(?:[\\/~]|[A-Za-z]:)|\.\./.test(word))) continue
+            const from = dir === FRESH ? null : dir
+            if (program === 'find') planFind(known, from, userHome, windows, powershell, plan)
+            else if (planGit(known, from, userHome, windows, powershell, plan)) sure = true
+          }
+          if (sure && known.some((word) => /[$`]/.test(word))) for (const word of plan.unresolved.splice(already)) hold(word)
           continue
         }
         const xargs = program === 'xargs' && args.find((word) => /^(?:rm|rmdir|mv|cp|sed|git|sh|bash)$/.test(programBase(unquote(word))))
@@ -383,11 +711,9 @@ export function backupPlan(tool: string, command: string, cwd: string, home: str
           if (inPlace) {
             add(inPlace.files, 'sed')
             if (inPlace.suffix) {
-              for (const word of inPlace.files) {
-                const path = resolve(word)
-                if (!path) continue
+              for (const path of inPlace.files.flatMap((word) => resolve(word))) {
                 const suffix = inPlace.suffix
-                const previous = absolute(suffix.includes('*') ? suffix.replaceAll('*', path) : path + suffix, dir, userHome, windows, false)
+                const previous = absolute(suffix.includes('*') ? suffix.replaceAll('*', path) : path + suffix, null, userHome, windows, false)
                 if (previous) plan.targets.push({ path: previous, op: 'sed' })
               }
             }
@@ -417,26 +743,29 @@ export function backupPlan(tool: string, command: string, cwd: string, home: str
           : operands(words, { cmdFlags: cmdRemove ? /^\/[fsq]$/i : undefined, powershell: powershell && !cmd })
         if (remove) {
           add(paths, 'rm')
+          if (powershell && !cmd && !paths.length) hold(`${stage.trim()}${at ? ' (paths from the pipeline)' : ''}`)
         } else if (mirror && paths[1]) {
-          const path = resolve(paths[1])
-          if (path) plan.targets.push({ path, op: 'robocopy' })
+          add([paths[1]], 'robocopy')
         } else if ((move || copy) && paths.length >= 2) {
-          const path = resolve(paths.at(-1)!)
-          if (!path) continue
+          if (move && !powershell && spots(paths.at(-1)!).includes(FRESH) &&
+            paths.slice(0, -1).some((word) => spots(word).some((path) => path !== FRESH))) filled = true
+          const destinations = resolve(paths.at(-1)!)
+          if (!destinations.length) continue
           const op = move ? 'mv' : 'cp'
           const intoContents = copy && paths.slice(0, -1).some((word) => /[\\/]\.$/.test(unquote(word)))
           if (intoContents || (!powershell && args.some((a) => /^--no-target-directory$|^-[^-]*T[^-]*$/.test(a)))) {
-            plan.targets.push({ path, op })
+            plan.targets.push(...destinations.map((path) => ({ path, op })))
           } else {
-            const into = paths.slice(0, -1).map(resolve).map((p) => p?.split('/').at(-1)).filter(Boolean)
-              .map((name) => joinPath(path, name!))
-            plan.targets.push({ path, op, into })
+            const names = paths.slice(0, -1).flatMap((word) => resolve(word)).map((path) => path.split('/').at(-1)!).filter(Boolean)
+            plan.targets.push(...destinations.map((path) => ({ path, op, into: names.map((name) => joinPath(path, name)) })))
           }
         }
       }
     }
     plan.targets = separateTargets(plan.targets)
-    plan.unresolved = [...new Set(plan.unresolved)]
+    const typed = (words: string[]) => unique(words.map((word) => word.replace(/"\$([!?*+@]\([^"]*\))"/g, '$1')))
+    plan.unresolved = typed(plan.unresolved)
+    if (plan.held) plan.held = typed(plan.held)
   } catch {}
   return plan
 }
@@ -449,9 +778,11 @@ $ProgressPreference = 'SilentlyContinue'
 function Item($path) {
   try { Get-Item -LiteralPath $path -Force } catch [System.Management.Automation.ItemNotFoundException] {}
 }
-function Link($item) { $item -and $item.LinkType -in 'SymbolicLink', 'Junction' }
+# every link has the ReparsePoint attribute (1024); LinkType opens the file, so it is read only then
+function Link($item) { $item -and ([int]$item.Attributes -band 1024) -and $item.LinkType -in 'SymbolicLink', 'Junction' }
 function Parents($path) {
   for ($p = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($path)); $p; $p = [IO.Path]::GetDirectoryName($p)) {
+    try { if (!([int][IO.File]::GetAttributes($p) -band 1024)) { continue } } catch {}
     if (Link (Item $p)) { throw 'link' }
   }
 }
@@ -684,6 +1015,7 @@ function Run-Job($src, $tmp, $old, $dest) {
 }
 while ($null -ne ($line = [Console]::ReadLine())) {
   $a = $line.Split([char]9)
+  if ($a[0] -ceq '#op') { $env:AS_OP = $a[1]; $env:AS_MAX = $a[2]; $env:AS_LOCK_TOKEN = $a[3]; continue }
   try { $answer = Run-Job $a[0] $a[1] $a[2] $a[3] }
   catch {
     $why = if ($_.Exception.Message -eq 'link') { 'link' } else { $env:AS_OP }
@@ -845,6 +1177,7 @@ job() {
   esac
 }
 while IFS="$tab" read -r src tmp old dest; do
+  if [ "$src" = '#op' ]; then AS_OP=$tmp; AS_MAX=$old; AS_LOCK_TOKEN=$dest; continue; fi
   answer=$(job "$src" "$tmp" "$old" "$dest")
   if [ "$?" -ne 0 ]; then printf '{"ok":false,"why":"%s"}\n' "$AS_OP"
   elif [ -n "$answer" ]; then printf '%s\n' "$answer"
@@ -859,16 +1192,60 @@ function helperArgv(windows: boolean): string[] {
   return ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', b64Encode(encoded)]
 }
 
-async function helper($: EngineInterface, home: string, op: 'measure' | 'copy' | 'swap' | 'rollback' | 'restore' | 'remove' | 'prepare' | 'index' | 'find',
+const newChild = (): Child => ({ text: '', answered: false, off: false })
+
+async function closeChild($: EngineInterface, child: Child): Promise<void> {
+  const token = child.token
+  child.off = true
+  child.token = undefined
+  if (token !== undefined) try { await $.process.close({ token }) } catch {}
+}
+
+async function askChild($: EngineInterface, child: Child, windows: boolean, text: string, count: number): Promise<string[] | null> {
+  if (child.off) return null
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    if (child.token === undefined) child.token = (await $.process.open({ argv: helperArgv(windows), cwd: $.plugin.root })).token
+    const token = child.token
+    const end = Date.now() + 3 * HELPER_TIMEOUT_MS
+    for (let i = 0; i < text.length; i += 1_000_000) await $.process.send({ token, text: text.slice(i, i + 1_000_000) })
+    while (child.text.split('\n').length <= count) {
+      const read = $.process.read({ token })
+      read.catch(() => undefined)
+      const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), Math.min(HELPER_TIMEOUT_MS, end - Date.now())) })
+      const piece: any = await Promise.race([read, late])
+      clearTimeout(timer)
+      if (piece === null) { child.answered = true; throw new Error('timeout') }
+      if (piece.exit) throw new Error('exit')
+      if (piece.stream === 'stdout') child.text += piece.text
+    }
+    const lines = child.text.split('\n')
+    child.text = lines.slice(count).join('\n')
+    child.answered = true
+    return lines.slice(0, count)
+  } catch {
+    const answered = child.answered
+    await closeChild($, child)
+    return answered ? child.text.split('\n').slice(0, -1) : null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function helper($: EngineInterface, child: Child, home: string, op: 'measure' | 'copy' | 'swap' | 'rollback' | 'restore' | 'remove' | 'prepare' | 'index' | 'find',
   jobs: string[][], token = ''): Promise<JobResult[]> {
   if (!jobs.length) return []
   try {
     const windows = !!drive(home) || jobs.some((job) => job.some(drive))
-    const r: any = await $.process.run(helperArgv(windows), {
-      cwd: $.plugin.root, env: { AS_OP: op, AS_MAX: String(backupLimits().one), AS_LOCK_TOKEN: token }, timeoutMs: 60_000,
-      stdin: `${jobs.map((job) => job.join('\t')).join('\n')}\n`,
-    })
-    const lines = String(r?.stdout ?? '').split(/\r?\n/).filter((line) => line.trim())
+    const max = String(backupLimits().one)
+    const stdin = `${jobs.map((job) => job.join('\t')).join('\n')}\n`
+    let lines = await askChild($, child, windows, `#op\t${op}\t${max}\t${token}\n${stdin}`, jobs.length)
+    if (!lines) {
+      const r: any = await $.process.run(helperArgv(windows), {
+        cwd: $.plugin.root, env: { AS_OP: op, AS_MAX: max, AS_LOCK_TOKEN: token }, timeoutMs: HELPER_TIMEOUT_MS, stdin,
+      })
+      lines = String(r?.stdout ?? '').split(/\r?\n/).filter((line) => line.trim())
+    }
     return jobs.map((_, i) => {
       try { return JSON.parse(lines[i] ?? '') ?? {} } catch { return {} }
     })
@@ -933,10 +1310,10 @@ async function readIndex($: EngineInterface, home: string, notes: string[]): Pro
   return index
 }
 
-async function writeIndex($: EngineInterface, home: string, index: Index): Promise<void> {
+async function writeIndex($: EngineInterface, child: Child, home: string, index: Index): Promise<void> {
   const path = indexPath(home)
   const nonce = sha256Hex(utf8(`${Date.now()}:${Math.random()}`)).slice(0, 16)
-  const [result] = await helper($, home, 'index', [[path, `${path}.${nonce}.tmp`, JSON.stringify(index)]])
+  const [result] = await helper($, child, home, 'index', [[path, `${path}.${nonce}.tmp`, JSON.stringify(index)]])
   if (result?.ok !== true) throw new BackupIndexError('The backup index could not be updated.')
 }
 
@@ -945,21 +1322,21 @@ function entryDirs(root: string, key: string): [tmp: string, old: string, dest: 
   return [`${dest}.tmp`, `${dest}.old`, dest]
 }
 
-async function takeLease($: EngineInterface, home: string): Promise<Lease | null> {
+async function takeLease($: EngineInterface, child: Child, home: string): Promise<Lease | null> {
   const previous = pending
   let done!: () => void
   pending = new Promise<void>((resolve) => { done = resolve })
   await previous
   const path = joinPath(backupRoot(home, home), '.backup.lock')
   const token = sha256Hex(utf8(`${Date.now()}:${Math.random()}`))
-  const [answer] = await helper($, home, 'measure', [[path]], token)
+  const [answer] = await helper($, child, home, 'measure', [[path]], token)
   if (answer?.ok === true) return { path, token, done }
   done()
   return null
 }
 
-async function releaseLease($: EngineInterface, home: string, lease: Lease): Promise<void> {
-  try { await helper($, home, 'remove', [[lease.path]], lease.token) } finally { lease.done() }
+async function releaseLease($: EngineInterface, child: Child, home: string, lease: Lease): Promise<void> {
+  try { await helper($, child, home, 'remove', [[lease.path]], lease.token) } finally { lease.done() }
 }
 
 async function gitText($: EngineInterface, dir: string, args: string[], literal = true, stdin?: string): Promise<string | null> {
@@ -1174,7 +1551,7 @@ function windowsFindArgs(job: FindTarget, home: string): string[][] | null {
   return rootsAbsolute.map((root) => [root!, JSON.stringify(query)])
 }
 
-async function findTargets($: EngineInterface, home: string, plan: Plan): Promise<Target[]> {
+async function findTargets($: EngineInterface, child: Child, home: string, plan: Plan): Promise<Target[]> {
   const targets: Target[] = []
   for (const job of plan.find ?? []) {
     const { dir, args } = job
@@ -1182,7 +1559,7 @@ async function findTargets($: EngineInterface, home: string, plan: Plan): Promis
       const windowsJobs = drive(dir) ? windowsFindArgs(job, home) : null
       let names: string[]
       if (windowsJobs) {
-        const results = await helper($, home, 'find', windowsJobs)
+        const results = await helper($, child, home, 'find', windowsJobs)
         if (results.some((result) => !result.ok)) plan.unresolved.push(`find -delete in ${dir}`)
         names = results.flatMap((answer) => answer.paths ?? [])
       } else {
@@ -1200,6 +1577,64 @@ async function findTargets($: EngineInterface, home: string, plan: Plan): Promis
     } catch { plan.unresolved.push(`find -delete in ${dir}`) }
   }
   return targets
+}
+
+function segmentRx(segment: string, ignoreCase: boolean): RegExp | null {
+  let source = ''
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i]!
+    if (c === MARKS[0]) source += '.*'
+    else if (c === MARKS[1]) source += '.'
+    else if (c === MARKS[2]) {
+      const set = /^([!^]?)(\]?[^\]]*)\]/.exec(segment.slice(i + 1))
+      if (!set) { source += '\\['; continue }
+      if (/[\ue020-\ue022]/.test(set[2]!)) return null
+      source += `[${set[1] ? '^' : ''}${set[2]!.replace(/[\\\]^]/g, '\\$&')}]`
+      i += set[0].length
+    } else source += c.replace(/[.+^${}()|\\\]*?[]/g, '\\$&')
+  }
+  try { return new RegExp(`^${source}$`, ignoreCase ? 'is' : 's') } catch { return null }
+}
+
+async function globTargets($: EngineInterface, plan: Plan): Promise<Target[]> {
+  const targets: Target[] = []
+  for (const glob of plan.globs ?? []) {
+    const [root, ...segments] = glob.path.split('/')
+    let found = [root!]
+    let known = true
+    for (const [at, segment] of segments.entries()) {
+      if (!/[\ue020-\ue022]/.test(segment)) { found = found.map((dir) => `${dir}/${segment}`); continue }
+      const rx = segmentRx(segment, !!drive(glob.path))
+      const next: string[] = []
+      if (!rx) known = false
+      for (const dir of rx ? found : []) {
+        let entries: any[] = []
+        try { entries = await $.fs.list(dir.includes('/') ? dir : `${dir}/`) } catch {
+          if (await Promise.resolve($.fs.exists(dir)).catch(() => true)) known = false
+        }
+        for (const entry of entries) {
+          if (!rx!.test(entry.name) || (!glob.dots && entry.name.startsWith('.') && !segment.startsWith('.'))) continue
+          if (at === segments.length - 1 || entry.kind !== 'file') next.push(`${dir}/${entry.name}`)
+        }
+      }
+      found = next
+      if (found.length > EXPAND_MAX) known = false
+      if (!known) break
+    }
+    if (known) targets.push(...found.map((path) => ({ path, op: glob.op })))
+    else {
+      plan.unresolved.push(glob.word)
+      if (glob.op === 'rm') (plan.held ??= []).push(glob.word)
+    }
+  }
+  return targets
+}
+
+async function existing($: EngineInterface, targets: Target[]): Promise<Target[]> {
+  const there = await Promise.all(targets.map(async ({ path }) => {
+    try { return (await $.fs.exists(path)) !== false } catch { return true }
+  }))
+  return targets.filter((_, i) => there[i])
 }
 
 async function recoverable($: EngineInterface, target: Measured): Promise<boolean> {
@@ -1239,9 +1674,9 @@ function forgetDryRuns(key: string): void {
   for (const remembered of dryRuns.keys()) if (remembered.endsWith(`\n${key}`)) dryRuns.delete(remembered)
 }
 
-async function removeEntries($: EngineInterface, home: string, index: Index, keys: string[]): Promise<number> {
+async function removeEntries($: EngineInterface, child: Child, home: string, index: Index, keys: string[]): Promise<number> {
   const records = keys.map((key) => ({ key, dirs: entryDirs(index.entries[key]!.root, key) }))
-  const removed = await helper($, home, 'remove', records.flatMap(({ dirs }) => dirs.map((path) => [path])))
+  const removed = await helper($, child, home, 'remove', records.flatMap(({ dirs }) => dirs.map((path) => [path])))
   let count = 0
   for (let i = 0; i < records.length; i++) {
     if (!removed.slice(i * 3, i * 3 + 3).every((answer) => answer.ok === true)) continue
@@ -1250,29 +1685,31 @@ async function removeEntries($: EngineInterface, home: string, index: Index, key
     forgetDryRuns(key)
     count++
   }
-  if (count) await writeIndex($, home, index)
+  if (count) await writeIndex($, child, home, index)
   return count
 }
 
-async function purgeIndex($: EngineInterface, home: string, index: Index, now: number): Promise<void> {
+async function purgeIndex($: EngineInterface, child: Child, home: string, index: Index, now: number): Promise<void> {
   const expired = Object.entries(index.entries).filter(([, row]) => !row.permanent && now >= expiry(row)).map(([key]) => key)
-  if (expired.length) await removeEntries($, home, index, expired)
+  if (expired.length) await removeEntries($, child, home, index, expired)
 }
 
 export async function backupPurge($: EngineInterface): Promise<string[]> {
   const notes: string[] = []
+  const child = newChild()
   try {
     const { home: rawHome } = await engineDirs($)
     const home = absolute(rawHome, null, '', !!drive(rawHome), false)
     if (!home || !(await $.fs.exists(indexPath(home)))) return notes
-    const lease = await takeLease($, home)
+    const lease = await takeLease($, child, home)
     if (!lease) return notes
     try {
-      await purgeIndex($, home, await readIndex($, home, notes), Number(await $.clock.now()))
+      await purgeIndex($, child, home, await readIndex($, home, notes), Number(await $.clock.now()))
     } finally {
-      await releaseLease($, home, lease)
+      await releaseLease($, child, home, lease)
     }
   } catch (error) { notes.push(indexError(error)) }
+  finally { await closeChild($, child) }
   return notes
 }
 
@@ -1282,8 +1719,14 @@ function displaySize(bytes: number): string {
   return `${(bytes / 1024 ** unit).toFixed(2).replace(/\.?0+$/, '')} ${['bytes', 'KB', 'MB', 'GB', 'TB'][unit]}`
 }
 
-function failure(notes: string[], path: string, why: string): void {
-  notes.push(`${NOTE_PREFIX}: no backup was made for ${path}: ${why}.`)
+function listed(items: readonly string[], max = 5): string {
+  const shown = items.slice(0, max).map((item) => (item.length > 300 ? `${item.slice(0, 300)}...` : item)).join(', ')
+  return items.length > max ? `${shown} and ${items.length - max} more` : shown
+}
+
+function failureNotes(failed: readonly Failed[]): string[] {
+  return unique(failed.map((f) => f.why)).map((why) =>
+    `${NOTE_PREFIX}: no backup was made for ${listed(failed.filter((f) => f.why === why).map((f) => f.path))}: ${why}.`)
 }
 
 async function secretFiles($: EngineInterface, data: string, target: Measured): Promise<string[]> {
@@ -1303,13 +1746,13 @@ async function secretFiles($: EngineInterface, data: string, target: Measured): 
   return secrets
 }
 
-async function saveBackups($: EngineInterface, home: string, targets: Measured[], notes: string[]): Promise<void> {
+async function saveBackups($: EngineInterface, child: Child, home: string, targets: Measured[], notes: string[], failed: Failed[]): Promise<void> {
   const now = Number(await $.clock.now())
   const index = await readIndex($, home, notes)
-  await purgeIndex($, home, index, now)
+  await purgeIndex($, child, home, index, now)
   const local = backupRoot(home, home)
   const preferred = [...new Set(targets.map((target) => backupRoot(target.path, home)))].filter((root) => root !== local)
-  const checked = await helper($, home, 'prepare', preferred.map((root) => [root]))
+  const checked = await helper($, child, home, 'prepare', preferred.map((root) => [root]))
   const privateRoots = new Set(preferred.filter((_, i) => checked[i]?.ok === true))
   const prepared: { target: Measured; permanent: boolean }[] = []
   for (let i = 0; i < targets.length; i += 8) {
@@ -1323,13 +1766,13 @@ async function saveBackups($: EngineInterface, home: string, targets: Measured[]
     const key = entryKey(target.path)
     return { target, permanent, key, root, priorRoot: index.entries[key]?.root, args: [target.path, ...entryDirs(root, key)] }
   })
-  const copied = await helper($, home, 'copy', jobs.map((job) => job.args))
+  const copied = await helper($, child, home, 'copy', jobs.map((job) => job.args))
   const ready = jobs.filter((job, i) => {
     if (copied[i]?.ok === true) return true
-    failure(notes, job.target.path, 'copy failed')
+    failed.push({ path: job.target.path, why: 'copy failed' })
     return false
   })
-  const swapped = await helper($, home, 'swap', ready.map((job) => job.args))
+  const swapped = await helper($, child, home, 'swap', ready.map((job) => job.args))
   const written: typeof jobs = []
   let bytes = 0
   for (let i = 0; i < ready.length; i++) {
@@ -1337,7 +1780,7 @@ async function saveBackups($: EngineInterface, home: string, targets: Measured[]
     const { target, root, key, permanent } = job
     const got = swapped[i]
     if (got?.ok !== true || !natural(got.bytes) || !natural(got.files)) {
-      failure(notes, target.path, got?.why === 'verify' ? 'verify failed' : 'swap failed')
+      failed.push({ path: target.path, why: got?.why === 'verify' ? 'verify failed' : 'swap failed' })
       continue
     }
     index.entries[key] = { path: target.path, root, at: now, kind: target.kind, bytes: got.bytes,
@@ -1347,39 +1790,44 @@ async function saveBackups($: EngineInterface, home: string, targets: Measured[]
   }
   const count = written.length
   if (!count) return
-  try { await writeIndex($, home, index) } catch (error) {
-    const rolledBack = await helper($, home, 'rollback', written.map((job) => job.args))
-    for (const [i, job] of written.entries()) {
-      if (rolledBack[i]?.ok !== true) notes.push(`${NOTE_PREFIX}: Could not roll back the backup for ${job.target.path} after the index update failed.`)
-    }
+  try { await writeIndex($, child, home, index) } catch (error) {
+    const rolledBack = await helper($, child, home, 'rollback', written.map((job) => job.args))
+    const stuck = written.filter((_, i) => rolledBack[i]?.ok !== true).map((job) => job.target.path)
+    if (stuck.length) notes.push(`${NOTE_PREFIX}: Could not roll back the backup for ${listed(stuck)} after the index update failed.`)
     throw error
   }
   const oldPaths = written.map(({ args }) => args[2]!)
   const present = await Promise.all(oldPaths.map((path) => $.fs.exists(path))).catch(() => oldPaths.map(() => true))
   const previous = oldPaths.filter((_, i) => present[i])
-  const removed = await helper($, home, 'remove', previous.map((path) => [path]))
-  for (const [i, result] of removed.entries()) {
-    if (!result.ok) notes.push(`${NOTE_PREFIX}: Could not remove the previous backup at ${previous[i]}.`)
-  }
+  const removed = await helper($, child, home, 'remove', previous.map((path) => [path]))
+  const left = previous.filter((_, i) => !removed[i]?.ok)
+  if (left.length) notes.push(`${NOTE_PREFIX}: Could not remove the previous backup at ${listed(left)}.`)
   notes.unshift(`${NOTE_PREFIX}: backed up ${count} path${count === 1 ? '' : 's'} before this command (${displaySize(bytes)}); the undo tool with backup "list" shows them.`)
+  const stale: string[] = []
+  const secret: { key: string; names: string[] }[] = []
+  const unchecked: string[] = []
   for (const { target, permanent, root, key, priorRoot, args } of written) {
     forgetDryRuns(key)
     if (priorRoot && pathIdentity(priorRoot) !== pathIdentity(root)) {
       const removed = pathIdentity(priorRoot) === pathIdentity(local) || privateRoots.has(priorRoot)
-        ? await helper($, home, 'remove', entryDirs(priorRoot, key).map((path) => [path])) : []
+        ? await helper($, child, home, 'remove', entryDirs(priorRoot, key).map((path) => [path])) : []
       if (!removed.length || removed.some((result) => !result.ok)) {
-        notes.push(`${NOTE_PREFIX}: The previous copy of ${target.path} could not be removed from ${priorRoot}.`)
+        stale.push(`${target.path} could not be removed from ${priorRoot}`)
       }
     }
     if (!permanent) continue
     try {
       const names = await secretFiles($, joinPath(args[3]!, 'data'), target)
-      if (names.length) notes.push(`${NOTE_PREFIX}: ${SUGGESTION_PREFIX}: Tell the user a permanent backup kept ${names.map((name) => JSON.stringify(name)).join(', ')}. ` +
-        `To delete the copy, call the undo tool with backup "remove ${key}".`)
-    } catch {
-      notes.push(`${NOTE_PREFIX}: The permanent backup of ${target.path} could not be checked for secret-like file names.`)
-    }
+      if (names.length) secret.push({ key, names })
+    } catch { unchecked.push(target.path) }
   }
+  if (stale.length) notes.push(`${NOTE_PREFIX}: The previous copy of ${listed(stale)}.`)
+  for (const { key, names } of secret.slice(0, 5)) {
+    notes.push(`${NOTE_PREFIX}: ${SUGGESTION_PREFIX}: Tell the user a permanent backup kept ${listed(names.map((name) => JSON.stringify(name)), 20)}. ` +
+      `To delete the copy, call the undo tool with backup "remove ${key}".`)
+  }
+  if (secret.length > 5) notes.push(`${NOTE_PREFIX}: ${secret.length - 5} more permanent backups kept files with secret-like names; the undo tool with backup "list" shows them.`)
+  if (unchecked.length) notes.push(`${NOTE_PREFIX}: The permanent backup of ${listed(unchecked)} could not be checked for secret-like file names.`)
   const rows = Object.values(index.entries)
   const total = rows.reduce((n, row) => n + row.bytes, 0)
   if (total > backupLimits().total) {
@@ -1390,8 +1838,16 @@ async function saveBackups($: EngineInterface, home: string, targets: Measured[]
   }
 }
 
-async function beforeBackup($: EngineInterface, e: Obj): Promise<Report> {
+async function placesOf($: EngineInterface): Promise<Places> {
+  const text = async (read: () => Promise<unknown>) => { try { return String((await read()) ?? '') } catch { return '' } }
+  const tmp = await text(async () => $.env.get('TEMP'))
+  return { tmp: drive(tmp) ? normpath(normPath(tmp)) : '', tmpdir: await text(async () => $.env.get('TMPDIR')) }
+}
+
+async function beforeBackup($: EngineInterface, child: Child, e: Obj): Promise<Report> {
   const notes: string[] = []
+  const failed: Failed[] = []
+  const report = (): Report => ({ notes: [...notes, ...failureNotes(failed)] })
   const { home: rawHome } = await engineDirs($)
   const cwd = String(await $.session.cwd())
   const windows = !!(drive(rawHome) || drive(cwd))
@@ -1404,54 +1860,72 @@ async function beforeBackup($: EngineInterface, e: Obj): Promise<Report> {
   for (const [key, expires] of refused) if (now >= expires) refused.delete(key)
   const retried = refused.has(key)
   const limit = backupLimits()
-  const plan = backupPlan(tool, command, cwd, home, windows, limit.patterns)
+  const plan = backupPlan(tool, command, cwd, home, windows, limit.patterns, await placesOf($))
   const git = await gitTargets($, home, plan)
-  const find = await findTargets($, home, plan)
-  const selected = await resolveMoves($, [...plan.targets, ...git, ...find])
-  const paths = selected.filter(({ path }) => {
+  const find = await findTargets($, child, home, plan)
+  const globs = await globTargets($, plan)
+  const selected = await existing($, await resolveMoves($, [...plan.targets, ...git, ...find, ...globs]))
+  const sealed = selected.length ? absolute(`${await dataDir($)}/sealed`, null, '', windows, false) : null
+  const paths = selected.filter(({ path, op }) => {
+    if (sealedDeny({ path }) || (sealed && (within(path, sealed) || within(sealed, path)))) {
+      failed.push({ path, why: 'protected key files are never copied' })
+      if (/^(?:rm|find|clean|robocopy|served)$/.test(op)) (plan.held ??= []).push(path)
+      return false
+    }
     const roots = rootsFor(path, home)
     if (roots.some((root) => within(path, root))) return false
     if (!roots.some((root) => within(root, path))) return true
-    failure(notes, path, 'the target contains a backup folder')
+    failed.push({ path, why: 'the target contains a backup folder' })
     return false
   })
-  const results = await helper($, home, 'measure', paths.map(({ path }) => [path]))
+  const results = await helper($, child, home, 'measure', paths.map(({ path }) => [path]))
   const measured: Measured[] = []
   for (let i = 0; i < paths.length; i++) {
     const t = paths[i]!
     const size = results[i]
-    if (size?.exists === false) { plan.unresolved.push(t.path); continue }
+    if (size?.exists === false) continue
     if (!size || (size.kind !== 'file' && size.kind !== 'dir') || !natural(size.bytes) || !natural(size.files)) {
-      failure(notes, t.path, size?.why?.startsWith('link') ? 'a link or special file was skipped' : 'measure failed')
+      failed.push({ path: t.path, why: size?.why?.startsWith('link') ? 'a link or special file was skipped' : 'measure failed' })
       continue
     }
     measured.push({ ...t, kind: size.kind, files: size.files, bytes: size.bytes })
   }
-  if (plan.unresolved.length) notes.push(`${NOTE_PREFIX}: no backup was made for ${[...new Set(plan.unresolved)].join(', ')} (the plugin could not resolve these paths).`)
-  if (!measured.length) return { notes }
+  const held = unique(plan.held ?? [])
+  const rest = unique(plan.unresolved).filter((word) => !held.includes(word))
+  if (rest.length) notes.push(`${NOTE_PREFIX}: no backup was made for ${listed(rest)} (the plugin could not resolve these paths).`)
   const over = measured.filter((t) => t.bytes > limit.one)
+  if (held.length && !retried) {
+    refused.set(key, now + 10 * 60_000)
+    const words = [...held.map((word) => word.slice(0, 200)), ...over.map((t) => `${t.path} (${displaySize(t.bytes)}, more than one backup takes)`)]
+    return { notes: [], deny: `${NOTE_PREFIX}: ${SUGGESTION_PREFIX}: this command deletes ${listed(words)}, which the plugin could not ` +
+      'resolve or back up, so the command did not run. Write the paths out, or give the variable a literal value in the same command, and they ' +
+      'are backed up first. Sending the same command again unchanged within ten minutes runs it without a backup for those paths.' }
+  }
+  if (!measured.length) return report()
   if (over.length && !retried) {
     refused.set(key, now + 10 * 60_000)
-    const sizes = over.map((t) => `${t.path} (${displaySize(t.bytes)})`).join(', ')
+    const sizes = listed(over.map((t) => `${t.path} (${displaySize(t.bytes)})`))
     return { notes: [], deny: `${NOTE_PREFIX}: ${SUGGESTION_PREFIX}: this command would delete or overwrite ${sizes}, ` +
       `more than the ${displaySize(limit.one)} one backup takes, so no backup was made and the command did not run. Tell the user the size and ` +
       'the paths before going on. Sending the same command again unchanged within ten minutes runs it without a backup for those paths.' }
   }
   const eligible = measured.filter((t) => t.bytes <= limit.one)
-  if (!eligible.length) return { notes }
-  const lease = await takeLease($, home)
+  if (!eligible.length) return report()
+  const lease = await takeLease($, child, home)
   if (!lease) {
-    failure(notes, eligible.map((t) => t.path).join(', '), 'the backup store is busy or unavailable')
-    return { notes }
+    failed.push(...eligible.map((t) => ({ path: t.path, why: 'the backup store is busy or unavailable' })))
+    return report()
   }
-  try { await saveBackups($, home, eligible, notes) } catch (error) { notes.push(indexError(error)) }
-  finally { await releaseLease($, home, lease) }
-  return { notes }
+  try { await saveBackups($, child, home, eligible, notes, failed) } catch (error) { notes.push(indexError(error)) }
+  finally { await releaseLease($, child, home, lease) }
+  return report()
 }
 
 export async function backupCall($: EngineInterface, e: Obj, next: (e: Obj) => Promise<any>): Promise<any> {
+  if (sealedDeny(e)) return next(e)
   let report: Report | undefined
-  try { report = await beforeBackup($, e) } catch {}
+  const child = newChild()
+  try { report = await beforeBackup($, child, e) } catch {} finally { await closeChild($, child) }
   if (report?.deny) return { deny: report.deny }
   const ran = await next(e)
   if (!report?.notes.length || !ran || ran.deny !== undefined) return ran
@@ -1469,12 +1943,12 @@ function describeEntry(key: string, entry: Entry): string {
     (entry.permanent ? 'permanent' : `expires ${new Date(expiry(entry)).toISOString()}`)
 }
 
-async function applyUndo($: EngineInterface, home: string, e: Obj, key: string, remove: boolean, notes: string[]): Promise<{ result: string }> {
+async function applyUndo($: EngineInterface, child: Child, home: string, e: Obj, key: string, remove: boolean, notes: string[]): Promise<{ result: string }> {
   const index = await readIndex($, home, notes)
   const row = index.entries[key]
   if (!row) return { result: `No backup found for ${key}.` }
   if (remove) {
-    const removed = await removeEntries($, home, index, [key])
+    const removed = await removeEntries($, child, home, index, [key])
     return { result: removed ? `Removed backup ${key} for ${row.path}.` : `Could not remove backup ${key} for ${row.path}.` }
   }
   const id = `${String(await $.session.id())}\n${key}`
@@ -1492,13 +1966,14 @@ async function applyUndo($: EngineInterface, home: string, e: Obj, key: string, 
   const data = (await $.fs.exists(joinPath(dest, 'data'))) ? joinPath(dest, 'data') : joinPath(old, 'data')
   const at = new Date(Number(await $.clock.now())).toISOString().slice(0, 19).replace(/\D/g, '')
   const aside = e.overwrite === true ? `${row.path}.before-restore-${at}` : ''
-  const [answer] = await helper($, home, 'restore', [[data, row.path, aside]])
+  const [answer] = await helper($, child, home, 'restore', [[data, row.path, aside]])
   if (answer?.ok !== true) return { result: `Could not restore backup ${key} to ${row.path}.` }
   return { result: `Restored ${row.path} from backup ${key}.` + (answer.aside ? ` The previous path was kept at ${aside}.` : '') }
 }
 
 export async function backupUndo($: EngineInterface, e: Obj): Promise<{ result: string }> {
   const notes: string[] = []
+  const child = newChild()
   const report = (answer: string) => ({ result: [...notes, answer].join('\n') })
   try {
     if (e.agentId) return { result: 'Only the main conversation can manage local backups.' }
@@ -1514,12 +1989,12 @@ export async function backupUndo($: EngineInterface, e: Obj): Promise<{ result: 
     const match = /^(?:(remove)\s+)?([a-f0-9]{16})$/.exec(word)
     if (!match) return { result: 'Use backup "list", a backup id for a dry run, or "remove <id>".' }
     const remove = match[1] === 'remove'
-    if (!remove && e.apply !== true) return report((await applyUndo($, home, e, match[2]!, false, notes)).result)
-    const lease = await takeLease($, home)
+    if (!remove && e.apply !== true) return report((await applyUndo($, child, home, e, match[2]!, false, notes)).result)
+    const lease = await takeLease($, child, home)
     if (!lease) return { result: 'The local backup store is busy or unavailable. Try again.' }
-    try { return report((await applyUndo($, home, e, match[2]!, remove, notes)).result) }
-    finally { await releaseLease($, home, lease) }
+    try { return report((await applyUndo($, child, home, e, match[2]!, remove, notes)).result) }
+    finally { await releaseLease($, child, home, lease) }
   } catch (error) {
     return report(error instanceof BackupIndexError ? indexError(error) : 'Undo could not finish the local backup operation.')
-  }
+  } finally { await closeChild($, child) }
 }

@@ -3,6 +3,10 @@ import { vaultMask } from './vault'
 
 type Obj = Record<string, any>
 
+let stillSaid: Record<string, number> = {}
+export const stillSaidAt = (id: string): number | undefined => stillSaid[id]
+export const stillSaidReset = (): void => { stillSaid = {} }
+
 export type StallLedger = Record<string, { first: number; last: number; count: number }>
 export type StallCall = {
   id: string
@@ -305,13 +309,14 @@ export function stallDue(snapshot: StallSnapshot, at: number, table: Obj | null)
         const key = `redirect:${t.id}`
         if (quiet(subject) || ledger[key] || !textOf(s.auto_task_still)) continue
         mark(ledger, key, at)
+        stillSaid[t.id] = at
         deliver(`${(textOf(s.auto_task_still) ?? "").split(': ', 1)[0]}: background task ${t.id} ("${command}") writes its output to ${oneLine(target)}, so its own output file stays empty by design; read ${oneLine(target)} to follow it. This note comes once.`)
         continue
       }
       const shown = textOf(s.auto_task_still) && fill(s.auto_task_still, { task: t.id, command, minutes: mins(at - watched), subject })
       const file = target !== null ? target : t.user === true && t.output ? t.output : null
       const text = shown && file ? `${shown} Output file: ${oneLine(file)}.` : shown
-      signal(subject, text, deliver, taskCap)
+      signal(subject, text, (x) => { stillSaid[t.id] = at; deliver(x) }, taskCap)
     }
 
     const long = minutesOf(s.main_turn_minutes, 45)

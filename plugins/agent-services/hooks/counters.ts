@@ -130,6 +130,7 @@ export class Counters {
   private write(key: string, value: unknown): Promise<void> {
     const prev = this.writes.get(key) ?? Promise.resolve()
     const next = prev.then(() => (value === undefined ? this.store.delete(key) : this.store.set(key, value)))
+      .finally(() => listed.delete(this.store))
     const settled = next.catch(() => undefined)
     this.writes.set(key, settled)
     return next
@@ -243,6 +244,19 @@ export class Counters {
 }
 
 
+const LIST_MS = 1000
+const listed = new WeakMap<KV, { at: number; keys: Promise<string[]> }>()
+
+export function storeKeys(store: KV): Promise<string[]> {
+  const now = Date.now()
+  const held = listed.get(store)
+  if (held && now >= held.at && now - held.at < LIST_MS) return held.keys
+  const keys = store.keys()
+  listed.set(store, { at: now, keys })
+  keys.catch(() => listed.delete(store))
+  return keys
+}
+
 export async function readDay(store: KV, day: string): Promise<DayCounters> {
   const prefix = COUNTER_PREFIX + day + ':'
   const route = new Map<string, RouteRow>()
@@ -250,7 +264,7 @@ export async function readDay(store: KV, day: string): Promise<DayCounters> {
   const compact = new Map<string, CompactRow>()
   let keys: string[] = []
   try {
-    keys = await store.keys()
+    keys = await storeKeys(store)
   } catch {
   }
   for (const key of keys) {

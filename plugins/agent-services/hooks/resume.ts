@@ -5,7 +5,7 @@ import { fitLines, getJob, jobOpen, listJobs, setJobStatus, upsertJob, type Job 
 import { redact } from './redact'
 import { relNum, relText } from './reliability'
 import { NOTE_PREFIX } from './review'
-import { loadTaskState, projectDir, projectWriteDir } from './task_state_io'
+import { loadTaskState, projectWriteDir } from './task_state_io'
 import type { TaskState } from './task_state'
 import { vaultMask } from './vault'
 import { forgetSlot, sameAsLast } from './quiet'

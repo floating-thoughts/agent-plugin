@@ -1,6 +1,7 @@
-import { rulesTable } from './rules'
+import { rulesTable, servedRegex } from './rules'
 import { exitOf, stagesOf } from './evidence'
 import { BRIEF_LABEL } from './flow'
+import { isFinished } from './quiet'
 
 type Obj = Record<string, any>
 type Texts = Record<string, string>
@@ -8,7 +9,8 @@ type FR = { failed?: string[]; neutral?: string[]; meta?: string[]; cause?: stri
 export type Entry = {
   key: string; agent: string; tool: string; step: string; sig: string; seq: number; match: string; prompt: number
   denied: boolean; sideEffect: boolean; expensive: boolean
-  rounds: number; asked: number; state: 'open' | 'fixed' | 'skipped' | 'needs_user' | 'expected' | 'exhausted' | 'carried'; notified: boolean
+  rounds: number; asked: number; state: 'open' | 'fixed' | 'skipped' | 'needs_user' | 'expected' | 'exhausted' | 'carried' | 'refused' | 'rerunning'; notified: boolean
+  task?: string
 }
 type Call = { seq: number; agent: string; tool: string; ok: boolean; match: string; alt: string; test: boolean; cmd: string; testWrite: string }
 export type ReportBlock = { kind: 'report' | 'expected'; text: string; step: string; cause: string; evidence: string; fix: string; fixed: string; skipped: string; needsUser: string }
@@ -22,7 +24,9 @@ let subBlocks: Record<string, number> = {}
 let handback: string[] = []
 let gapSaid: string[] = []
 let names: Record<string, string> = {}
+let owners = new Map<string, string>()
 let seenBlocks: string[] = []
+let ungiven: (() => void) | null = null
 let toolTexts: string[] = []
 let toolExpected: Record<string, number> = {}
 
@@ -223,6 +227,32 @@ export function turnTexts(messages: unknown, last: string): string[] {
 }
 
 
+export function refusedCall(done: Obj, text: string): boolean {
+  if (done.deny !== undefined || done.denied === true || done.decision === 'deny' ||
+    (isObj(done.permission) && (done.permission.decision === 'deny' || done.permission.behavior === 'deny'))) return true
+  return done.isError === true && (servedRegex('reliability_b', 'failure_hint.NOT_RUN_RX')?.test(text.slice(0, 1000)) ?? false)
+}
+
+function launchedTask(input: Obj, done: Obj, text: string): string | null {
+  const r = isObj(done.result) ? done.result : {}
+  if (typeof r.backgroundTaskId === 'string' && r.backgroundTaskId) return r.backgroundTaskId
+  const id = /running in (?:the )?background with ID:\s*([\w-]+)/i.exec(text)?.[1]
+  if (id) return id
+  if (input.run_in_background !== true && r.isAsync !== true && r.status !== 'async_launched') return null
+  return [r.agentId, done.agentId, /agentId:\s*([\w-]+)/.exec(text)?.[1]].find((x): x is string => typeof x === 'string' && x !== '') ?? ''
+}
+
+function settleReruns(): void {
+  for (const x of entries) if (x.state === 'rerunning' && x.task && isFinished(x.task)) x.state = 'fixed'
+  const left = entries.filter((x) => x.tool === 'background' && x.agent && ['open', 'exhausted'].includes(x.state) && isFinished(x.agent))
+  for (const a of new Set(left.map((x) => x.agent))) handOver(a, left.filter((x) => x.agent === a))
+}
+
+function own(agent: string, ids: readonly unknown[]): void {
+  for (const id of ids) if (typeof id === 'string' && id) owners.set(id, agent)
+  while (owners.size > 1000) owners.delete(owners.keys().next().value!)
+}
+
 function firstRunOfWrittenTest(agent: string, cmd: string): boolean {
   const mine = calls.filter((c) => c.agent === agent)
   const namesAny = (c: string) => /(?:^|[\s\\/'"])(?:test_[\w-]+|[\w-]+_test|[\w-]+\.(?:test|spec))(?:\.\w+)?\b/i.test(c)
@@ -242,11 +272,22 @@ export function reportToolEnd(e: Obj, done: Obj): Obj {
     const agent = typeof e.agentId === 'string' ? e.agentId : ''
     const tool = String(e.tool ?? '')
     const input = isObj(e.input) ? e.input : e
-    const denied = done.deny !== undefined || done.denied === true || done.decision === 'deny' ||
-      (isObj(done.permission) && (done.permission.decision === 'deny' || done.permission.behavior === 'deny'))
     const text = textOf(done.result) || (typeof done.deny === 'string' ? done.deny : '')
-    const userDeny = denied || (rxOf(fr()!.deny)?.test(text.slice(0, 4000)) ?? false)
-    const failed = done.isError === true || denied
+    const refused = refusedCall(done, text)
+    const userDeny = refused || (rxOf(fr()!.deny)?.test(text.slice(0, 4000)) ?? false)
+    const failed = done.isError === true || refused
+    const task = failed ? null : launchedTask(input, done, text)
+    if (!failed && (tool === 'TaskStop' || tool === 'KillShell')) {
+      for (const x of entries) {
+        if (x.state !== 'rerunning' || !x.task || x.task !== (input.task_id ?? input.shell_id)) continue
+        const its = x.agent === agent ? undefined : entries.find((y) => y.agent === agent && y.task === x.task && y.state === 'skipped')
+        x.state = its ? 'carried' : 'open'
+        if (its) its.state = 'open'
+      }
+    }
+    const watch = tool === 'Monitor' && !failed ? /^Monitor started \(task ([\w-]+)/.exec(text)?.[1] : undefined
+    if (task !== null || watch) own(agent, [task, watch, e.tool_use_id])
+    settleReruns()
     const path = String(input.file_path ?? input.path ?? '')
     const write = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(tool)
     const testWrite = write && /(?:^|[\\/])(?:tests?|__tests__|spec)[\\/]|(?:^|[\\/_.])(?:test|spec)[_.]|_test\.|\.test\.|\.spec\./i.test(path)
@@ -258,25 +299,32 @@ export function reportToolEnd(e: Obj, done: Obj): Obj {
     const isTest = isShell(tool) && stagesOf(cmd, tool).some((h) => h.kind === 'test')
     const firstRun = isTest && failed && firstRunOfWrittenTest(agent, cmd)
     const alt = nameKey(tool, input)
-    calls.push({ seq, agent, tool, ok: !failed, match, alt, test: isTest, cmd: cmd.slice(0, 300), testWrite: failed ? '' : testWrite })
+    calls.push({ seq, agent, tool, ok: !failed && task === null, match, alt, test: isTest, cmd: cmd.slice(0, 300), testWrite: failed ? '' : testWrite })
     calls = calls.slice(-300)
     let out = done
-    if (failed && !(!denied && expectedFailure({ ...e, input }, done, firstRun))) {
-      const sig = sigOf(text) || (denied ? 'denied' : 'failed')
+    if (failed && (refused || !expectedFailure({ ...e, input }, done, firstRun))) {
+      const sig = sigOf(text) || (refused ? 'denied' : 'failed')
+      const state = refused ? 'refused' as const : 'open' as const
       const key = `${agent}|${step}|${sig}`
       const had = entries.find((x) => x.key === key)
       if (had && had.prompt < promptNo) {
-        Object.assign(had, { state: 'open', rounds: 0, asked: 0, notified: false, denied: userDeny })
+        Object.assign(had, { state, rounds: 0, asked: 0, notified: false, denied: userDeny })
       } else if (had) {
-        if (had.state !== 'exhausted' && had.state !== 'open') had.state = 'open'
+        if (had.state !== 'exhausted' && had.state !== 'open') had.state = state
       } else {
         entries.push({ key, agent, tool, step, sig, seq, match, prompt: promptNo, denied: userDeny, sideEffect: isShell(tool) && sideEffectOf(cmd),
-          expensive: expensiveStep(step, tool), rounds: 0, asked: 0, state: 'open', notified: false })
+          expensive: expensiveStep(step, tool), rounds: 0, asked: 0, state, notified: false })
         entries = entries.slice(-100)
       }
       if (had) [had.seq, had.prompt] = [seq, promptNo]
+      if (refused && !/agent-services/i.test(text)) for (const x of entries) if (x.agent === agent && x.match === match && x.state === 'open') x.denied = true
     } else if (!failed) {
-      for (const x of entries) if (x.agent === agent && (x.match === match || x.match === alt && x.tool === 'background') && x.seq < seq && (x.state === 'open' || x.state === 'exhausted')) x.state = 'fixed'
+      for (const x of entries) {
+        if (x.agent !== agent || x.seq >= seq || !(x.match === match || x.match === alt && x.tool === 'background')) continue
+        if (!['open', 'exhausted', 'refused', 'rerunning'].includes(x.state)) continue
+        if (task === null) x.state = 'fixed'
+        else if (x.state !== 'refused') Object.assign(x, { state: 'rerunning', task })
+      }
     }
     if (!agent && (tool === 'Agent' || tool === 'Task')) {
       const id = [done.agentId, isObj(done.result) ? done.result.agentId : null, /agentId:\s*([\w-]+)/.exec(text)?.[1]].find((x) => typeof x === 'string' && x)
@@ -298,7 +346,7 @@ export function reportToolEnd(e: Obj, done: Obj): Obj {
   }
 }
 
-export function reportNotices(notices: readonly { id: string | null; call: string | null; status: string; summary: string }[]): void {
+export function reportNotices(notices: readonly { id: string | null; call: string | null; status: string; summary: string }[], reader = ''): void {
   try {
     if (!fr()) return
     for (const n of notices) {
@@ -307,10 +355,14 @@ export function reportNotices(notices: readonly { id: string | null; call: strin
       const sub = /^\s*agent\b/i.test(n.summary)
       const step = `background ${sub ? 'subagent' : 'command'} "${named}"`.slice(0, 80)
       const sig = (/exit code[:\s]+-?\d+/i.exec(n.summary)?.[0] ?? (n.status || 'failed')).toLowerCase().replace(/\d+/g, '#')
-      const key = `|${step}|${sig}|${task}`
+      const agent = owners.get(n.id ?? '') ?? owners.get(n.call ?? '') ?? reader
+      const key = `${agent}|${step}|${sig}|${task}`
       if (!task || entries.some((x) => x.key === key)) continue
+      const stopped = /^(?:killed|stopped|cancell?ed)$/.test(n.status)
+      for (const x of entries) if (x.state === 'rerunning' && x.task && (x.task === n.id || x.task === n.call)) x.state = stopped ? 'open' : 'carried'
+      if (stopped) continue
       seq += 1
-      entries.push({ key, agent: '', tool: 'background', step, sig, seq, match: sub ? nameKey('Agent', { description: named }) : stepKey('Bash', { command: named }),
+      entries.push({ key, agent, tool: 'background', step, sig, seq, match: sub ? nameKey('Agent', { description: named }) : stepKey('Bash', { command: named }),
         prompt: promptNo, denied: false, sideEffect: !sub && sideEffectOf(named), expensive: expensiveStep(named), rounds: 0, asked: 0, state: 'open', notified: false })
       entries = entries.slice(-100)
     }
@@ -329,6 +381,7 @@ export function reportOpen(step: string, sig: string, agent = ''): void {
 export function reportPrompt(e: Obj): string | null {
   try {
     if (!isObj(e) || e.agentId || !['composer', 'sdk', 'bridge'].includes(e.origin?.kind)) return null
+    settleReruns()
     promptNo += 1
     const left = entries.filter((x) => x.agent === '' && x.state === 'open')
     for (const x of left) x.state = 'carried'
@@ -340,6 +393,7 @@ export function reportPrompt(e: Obj): string | null {
 }
 
 export function reportHasOpen(agent: string): boolean {
+  settleReruns()
   return entries.some((x) => x.agent === agent && x.state === 'open')
 }
 
@@ -349,6 +403,8 @@ export function reportStop(agent: string, message: string, earlier: readonly str
     const f = fr()
     const t = f?.texts
     if (!f || !t) return null
+    settleReruns()
+    if (!agent) ungiven = holdMark()
     const open = () => entries.filter((x) => x.agent === agent && x.state === 'open')
     const own = reportBlocks(message).filter((b) => !toolTexts.includes(b.text))
     const ownTexts = own.map((b) => b.text)
@@ -374,7 +430,7 @@ export function reportStop(agent: string, message: string, earlier: readonly str
     const mine = entries.filter((x) => x.agent === agent && x.prompt === promptNo)
     const closed = mine.filter((x) => x.state !== 'open').map((x) => `${x.step} ${x.sig}`)
     const expected = blocks.some((b) => b.kind === 'expected') || toolExpected[agent] === promptNo
-    const quote = agent || !mine.length || expected ? null : failureGap(message, closed)
+    const quote = agent || !mine.some((x) => x.state === 'exhausted') || expected ? null : failureGap(message, closed)
     if (quote && !gapSaid.includes(quote) && t.need_report) {
       gapSaid = [...gapSaid, quote].slice(-20)
       return fill(t.need_report, { list: `"${quote}"`, steps: t.need_rerun ? fill(t.need_rerun, { step: quote }) : '' })
@@ -385,6 +441,23 @@ export function reportStop(agent: string, message: string, earlier: readonly str
   }
 }
 
+function holdMark(): () => void {
+  const said = gapSaid
+  const was = entries.filter((x) => x.agent === '' && x.state === 'open').map((x) => ({ x, asked: x.asked, rounds: x.rounds }))
+  return () => {
+    gapSaid = said
+    for (const { x, asked, rounds } of was) {
+      if (x.state === 'exhausted' && asked < 2) x.state = 'open'
+      if (x.state === 'open') Object.assign(x, { asked, rounds })
+    }
+  }
+}
+
+export function reportUngiven(): void {
+  ungiven?.()
+  ungiven = null
+}
+
 function settle(agent: string, blocks: readonly ReportBlock[], message: string, t: Texts): { notes: string[]; whys: Record<string, string>; matched: number } {
   const open = () => entries.filter((x) => x.agent === agent && x.state === 'open')
   const later = (x: Entry, ok?: boolean, match?: string) =>
@@ -393,7 +466,12 @@ function settle(agent: string, blocks: readonly ReportBlock[], message: string, 
   const notes: string[] = []
   const whys: Record<string, string> = {}
   let matched = 0
+  const aside = entries.filter((x) => x.agent === agent && (x.state === 'refused' && x.prompt === promptNo || x.state === 'rerunning'))
   for (const b of blocks) {
+    if (aside.length && aside.includes(matchEntry([...open(), ...aside], b)!)) {
+      matched += 1
+      continue
+    }
     const x = matchEntry(open(), b)
     if (!x) continue
     matched += 1
@@ -448,6 +526,7 @@ export function reportFromTool(agent: string, text: string): { blocks: number; m
   try {
     const t = fr()?.texts
     if (!t) return none
+    settleReruns()
     const message = String(text ?? '').slice(0, 6000)
     const blocks = reportBlocks(message).filter((b) => !seenBlocks.includes(b.text))
     const left = () => entries.filter((x) => x.agent === agent && x.state === 'open')
@@ -475,19 +554,23 @@ export function reportSubagentStop(agent: string, message: string): string | nul
     subBlocks[agent] = n + 1
     return block
   }
-  const left = entries.filter((x) => x.agent === agent && (x.state === 'open' || x.state === 'exhausted'))
-  if (left.length) handback = [...handback, ...left.map(label)].slice(-10)
+  handOver(agent, entries.filter((x) => x.agent === agent && ['open', 'exhausted', 'rerunning'].includes(x.state)))
+  return null
+}
+
+function handOver(agent: string, left: readonly Entry[]): void {
+  handback = [...handback, ...left.filter((x) => x.state !== 'rerunning').map(label)].slice(-10)
   const name = names[agent] || agent
   for (const x of left) {
+    const state = x.state === 'rerunning' ? 'rerunning' : 'open'
     x.state = 'skipped'
     const step = `subagent "${name}": ${x.step}`.slice(0, 140)
     const key = `|${step}|${x.sig}`
     if (entries.some((y) => y.key === key && y.state === 'open')) continue
     seq += 1
-    entries.push({ ...x, key, agent: '', step, seq, prompt: promptNo, rounds: 0, asked: 0, state: 'open', notified: false })
+    entries.push({ ...x, key, agent: '', step, seq, prompt: promptNo, rounds: 0, asked: 0, state, notified: false })
   }
   entries = entries.slice(-100)
-  return null
 }
 
 export function reportStateForTest(reset = false): { entries: Entry[]; calls: number; handback: string[] } {
@@ -500,7 +583,9 @@ export function reportStateForTest(reset = false): { entries: Entry[]; calls: nu
     handback = []
     gapSaid = []
     names = {}
+    owners = new Map<string, string>()
     seenBlocks = []
+    ungiven = null
     toolTexts = []
     toolExpected = {}
   }

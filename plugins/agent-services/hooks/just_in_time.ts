@@ -1,5 +1,5 @@
 import { normPath } from './paths'
-import { parseState, PUSH_LABEL, pushText, STATE_FILE, statePath } from './phase'
+import { ownPlanRecorded, parseState, PUSH_LABEL, pushText, STATE_FILE, statePath } from './phase'
 import { methodsLevel } from './methods_level'
 
 type Obj = Record<string, any>
@@ -12,12 +12,11 @@ type Rt = Promise<{
 } | null>
 type Reading = { running: boolean; steps: number; done: number }
 
-export const JIT_PHASE: Record<string, string> = { resume: 'plan', module_start: 'implement', ui: 'test', delivery: 'deliver' }
+export const JIT_PHASE: Record<string, string> = { resume: 'plan', module_start: 'implement', ui: 'test' }
 export const JIT_WHY: Record<string, string> = {
   resume: 'this session resumed',
   module_start: 'a new module is starting',
   ui: 'a UI file is being edited',
-  delivery: 'every plan step is checked done',
 }
 export const UI_FILE_RX = /\.(html?|css|scss|sass|less|jsx|tsx|vue|svelte)$/i
 export const JIT_SESSIONS_KEY = 'jit_sessions'
@@ -30,6 +29,9 @@ let notes = new Map<string, string | null>()
 let given = new Set<string>()
 let readings = new Map<string, Reading>()
 let touched = 0
+let latest: Rt | null = null
+let folder: string | null = null
+let ownPlan: boolean | null = null
 let deliveryMoment = false
 
 const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v)
@@ -104,7 +106,15 @@ function noteReading(r: NonNullable<Awaited<Rt>>, path: string, text: string | n
   const events = stateEvents(readings.get(path.toLowerCase()), cur)
   readings.set(path.toLowerCase(), cur)
   if (events.includes('delivery')) deliveryMoment = true
-  return events.map((e) => ask(r, e))
+  return events.filter((e) => e in JIT_PHASE).map((e) => ask(r, e))
+}
+
+async function ownPlanStart(r: NonNullable<Awaited<Rt>>, p: string): Promise<Promise<void>[]> {
+  if (folder === null || asked.has('module_start')) return []
+  const abs = /^(?:[a-zA-Z]:)?\//.test(p)
+  if (abs && !p.toLowerCase().startsWith(`${normPath(folder).replace(/\/+$/, '')}/`.toLowerCase())) return []
+  ownPlan ??= await ownPlanRecorded(folder, r.readText)
+  return ownPlan ? [ask(r, 'module_start')] : []
 }
 
 export function jitDeliveryTaken(): boolean {
@@ -114,6 +124,7 @@ export function jitDeliveryTaken(): boolean {
 }
 
 export async function jitStart(rt: Rt): Promise<void> {
+  latest = rt
   try {
     const r = await rt
     if (!r || !(await active(r))) return
@@ -140,11 +151,14 @@ async function touch(r: NonNullable<Awaited<Rt>>): Promise<void> {
 
 export async function jitPrompt(e: Obj, rt: Rt, cwd: () => Promise<string | null>): Promise<Obj> {
   if (e.agentId) return e
+  latest = rt
   try {
     const r = await rt
     if (!r) return e
     await touch(r)
     const dir = await cwd().catch(() => null)
+    folder = typeof dir === 'string' && dir ? dir : null
+    ownPlan = null
     const path = typeof dir === 'string' && dir ? statePath(dir) : null
     const waits = path ? noteReading(r, path, await r.readText(path)) : []
     const due = await take([...waits, ...[...asked].filter(([ev]) => !notes.has(ev)).map(([, p]) => p)])
@@ -168,7 +182,7 @@ export async function jitToolStart(e: Obj, rt: Rt): Promise<{ path: string | nul
     if (!p || !r) return null
     const waits: Promise<void>[] = []
     if (UI_FILE_RX.test(p) && !asked.has('ui')) waits.push(ask(r, 'ui'))
-    if (!isState(p)) return { path: null, waits }
+    if (!isState(p)) return { path: null, waits: [...waits, ...(await ownPlanStart(r, p))] }
     if (!readings.has(p.toLowerCase())) readings.set(p.toLowerCase(), readingOf(await r.readText(p)))
     return { path: p, waits }
   } catch {
@@ -184,12 +198,28 @@ export async function jitToolEnd(e: Obj, ran: Obj, started: { path: string | nul
       const r = await rt
       if (r) waits.push(...noteReading(r, started.path, await r.readText(started.path)))
     }
+    if (e.tool === 'ExitPlanMode' && ran.isError !== true) {
+      const r = await rt
+      if (r) waits.push(ask(r, 'module_start'))
+    }
     if (!waits.length && ![...notes].some(([ev, n]) => n && !given.has(ev))) return ran
     const due = await take(waits)
     return due.length ? { ...ran, context: [...(Array.isArray(ran.context) ? ran.context : []), ...due] } : ran
   } catch {
     return ran
   }
+}
+
+export async function jitTaskState(e: Obj, run: () => Promise<Obj>, dir: () => Promise<string | null>): Promise<Obj> {
+  const plan = !e.agentId && typeof e.op === 'string' && e.op.startsWith('plan_')
+  const r = plan ? await (latest ?? Promise.resolve(null)).catch(() => null) : null
+  const path = r ? await dir().then((d) => (d ? statePath(d) : null), () => null) : null
+  try {
+    if (r && path && !readings.has(path.toLowerCase())) readings.set(path.toLowerCase(), readingOf(await r.readText(path)))
+  } catch {}
+  const ran = await run()
+  if (e.op === 'user_equivalent') ownPlan = null
+  return r && path ? jitToolEnd(e, ran, { path, waits: [] }, latest!) : ran
 }
 
 export function jitResetForTest(): void {
@@ -199,4 +229,7 @@ export function jitResetForTest(): void {
   readings = new Map()
   touched = 0
   deliveryMoment = false
+  latest = null
+  folder = null
+  ownPlan = null
 }

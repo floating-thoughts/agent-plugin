@@ -100,11 +100,21 @@ function baseName(path: string): string {
   return path.split(/[\\/]/).pop() ?? path
 }
 
-function elsewhere(command: string, path: string): boolean {
+function cdFolder(command: string): { at: string; rest: string; sure: boolean } | null {
+  const m = /^\s*(?:cd|sl|set-location(?:\s+-(?:literal)?path)?)\s+(?:"([^"$`]+)"|'([^']+)'|([^\s;&|<>()'"$`\\]+))\s*(&&|;|\n)/i.exec(command)
+  const to = m?.[1] ?? m?.[2] ?? m?.[3] ?? ''
+  if (!m || !/^([a-z]:)?[\\/]/i.test(to)) return null
+  const rest = command.slice(m[0].length)
+  if (/\.\.|[~`]|\$[\w({]|[\\/`]\r?\n|(?<![\w.-])(?:cd|chdir|sl|pushd|popd|(?:set|push|pop)-location|xargs|parallel|find|fd|env|eval)(?![\w.-])|--(?:directory|work-tree|git-dir|chdir)/i.test(rest) || /\s-\w*C/.test(rest)) return null
+  return { at: spellPath(to), rest: rest.toLowerCase(), sure: m[4] === '&&' && !/;|\n|\|\||(?<!&)&(?!&)/.test(rest) }
+}
+
+function elsewhere(command: string, path: string, cwd: string): boolean {
   const re = new RegExp(`([^\\s"'|;&<>()]*)(?<![\\w.-])${escape(baseName(path))}(?![\\w.-])`, 'g')
   const own = spellPath(path).toLowerCase()
   const ownRel = !/^([a-z]:)?\//i.test(own)
   const same = (p: string) => p === own || (ownRel && p.endsWith(`/${own}`))
+  const cd = cdFolder(command)
   let seen = false
   for (const m of command.replace(/\\/g, '/').matchAll(re)) {
     const dir = m[1] ?? ''
@@ -112,6 +122,12 @@ function elsewhere(command: string, path: string): boolean {
       if (same(spellPath(`${dir}${baseName(path)}`).toLowerCase())) return false
     } else {
       const rel = `${dir}${baseName(path)}`.replace(/^(\.\/)+/, '').toLowerCase()
+      const root = baseName(own.slice(0, -rel.length - 1))
+      if (cd && dir && root && !cd.rest.includes(root) && /(?:^|[\s<>])["']?$/.test(command.slice(0, m.index)) &&
+        !same(spellPath(rel, cd.at).toLowerCase()) && (cd.sure || (!!cwd && !same(spellPath(rel, cwd).toLowerCase())))) {
+        seen = true
+        continue
+      }
       if (!dir || /^[~$%]/.test(rel) || /(^|\/)\.\.?(\/|$)/.test(rel) || same(rel) || own.endsWith(`/${rel}`)) return false
     }
     seen = true
@@ -153,10 +169,10 @@ function dropCopySources(command: string, path: string): string {
     .join('')
 }
 
-function shellHit(command: string, locked: readonly string[], cased: string[], anyCase: string[]): string | null {
+function shellHit(command: string, locked: readonly string[], cased: string[], anyCase: string[], cwd: string): string | null {
   const commands = [command, command.replace(/\\/g, '/')]
   for (const path of locked) {
-    if (elsewhere(command, path)) continue
+    if (elsewhere(command, path, cwd)) continue
     const name = `(?<![\\w.-])${escape(baseName(path))}`
     const at = `[^|;&]*${name}\\b`
     const pats = [...cased.map((s) => rx(fill(s, { name, at }), '', s)), ...anyCase.map((s) => rx(fill(s, { name, at }), 'i', s))]
@@ -165,21 +181,21 @@ function shellHit(command: string, locked: readonly string[], cased: string[], a
   return null
 }
 
-export function touchedBy(command: string, locked: readonly string[]): string | null {
+export function touchedBy(command: string, locked: readonly string[], cwd = ''): string | null {
   const a = part('authors')
   if (!a) return null
   for (const path of locked) {
-    if (shellHit(dropCopySources(command, path), [path], strings(a.shell_writes), strings(a.shell_writes_any_case))) return path
+    if (shellHit(dropCopySources(command, path), [path], strings(a.shell_writes), strings(a.shell_writes_any_case), cwd)) return path
   }
   return null
 }
 
-export function readBy(command: string, locked: readonly string[]): string | null {
+export function readBy(command: string, locked: readonly string[], cwd = ''): string | null {
   const a = part('authors')
   if (!a) return null
-  const hit = shellHit(command.replace(/\\/g, '/'), locked, [], strings(a.shell_reads_any_case))
+  const hit = shellHit(command.replace(/\\/g, '/'), locked, [], strings(a.shell_reads_any_case), cwd)
   if (hit) return hit
-  return locked.find((path) => !elsewhere(command, path) && dropCopySources(command, path) !== command) ?? null
+  return locked.find((path) => !elsewhere(command, path, cwd) && dropCopySources(command, path) !== command) ?? null
 }
 
 const writers = new Map<string, string>()
@@ -208,12 +224,12 @@ export function authorHit(e: Obj, cwd: string | null, hideTests = false, granted
     fill(a[key], { path, writer: String(writers.get(path) === 'main' ? a.writer_main : a.writer_other) })
   if (agent) {
     const locked = [...writers].filter(([p, by]) => by !== agent && !granted.includes(p)).map(([p]) => p)
-    const hit = target !== null && locked.includes(target) ? target : shell !== null ? touchedBy(shell, locked) : null
+    const hit = target !== null && locked.includes(target) ? target : shell !== null ? touchedBy(shell, locked, c) : null
     if (hit) return { path: hit, reason: reason('locked_reason', hit), read: false }
     if (a.hide_reads === true || (a.hide_reads === 'project' && hideTests)) {
       const opened = tool === 'Read' ? input.file_path : tool === 'Grep' ? input.path : undefined
       const opens = typeof opened === 'string' ? spellPath(opened, c) : null
-      const peek = opens !== null && locked.includes(opens) ? opens : shell !== null ? readBy(shell, locked) : null
+      const peek = opens !== null && locked.includes(opens) ? opens : shell !== null ? readBy(shell, locked, c) : null
       if (peek) return { path: peek, reason: reason('hidden_reason', peek), read: true }
     }
   }

@@ -1383,7 +1383,7 @@ type Scope = {
   cdSpell: boolean
   posixDialect?: 'bash' | 'zsh'
   expanding: Set<string>
-  budget: { steps: number; until?: number }
+  budget: { steps: number; until?: number; text?: string; handedOn?: number }
   stdin?: { code?: string; unscreenable?: string }
   lastpipe?: boolean
 }
@@ -1428,7 +1428,7 @@ function cloneDirState(d: DirState): DirState {
   }
 }
 
-function newScope(until?: number): Scope {
+function newScope(until?: number, text?: string): Scope {
   return {
     aliases: new Map(),
     functions: new Map(),
@@ -1447,7 +1447,7 @@ function newScope(until?: number): Scope {
     cdableVars: false,
     cdSpell: false,
     expanding: new Set(),
-    budget: { steps: 0, ...(until !== undefined ? { until } : {}) },
+    budget: { steps: 0, ...(until !== undefined ? { until } : {}), ...(text !== undefined ? { text } : {}) },
   }
 }
 
@@ -4096,6 +4096,8 @@ export function patternReadOperands(name: string, args: ShellWord[]): ShellWord[
     if (a.startsWith('--')) {
       const [option, value] = a.split('=', 2)
       if (/^(?:--regexp|--expression|--file)$/.test(option!)) patternOption = true
+      else if (option!.length > 3 && ['--regexp', '--expression'].some((o) => o.startsWith(option!))) patternOption = true
+      else if (/awk$/.test(name) && value !== undefined && option!.length > 3 && '--source'.startsWith(option!)) patternOption = true
       if (option === '--file') {
         if (value !== undefined) {
           const eq = arg.pattern.indexOf('=')
@@ -4114,6 +4116,7 @@ export function patternReadOperands(name: string, args: ShellWord[]): ShellWord[
     const values = /^(?:awk|gawk|mawk|nawk)$/.test(name) ? /[Ffv]/ : name === 'sed' ? /[efl]/ : name === 'rg' ? /[efgTtmABCdjE]/ : /[efdDmABC]/
     for (let j = 1; j < a.length; j++) {
       const flag = a[j]!
+      if (flag === 'e' && /awk$/.test(name) && j < a.length - 1) { patternOption = true; break }
       if (!values.test(flag)) continue
       if (flag === 'e' || flag === 'f') patternOption = true
       if (flag === 'f') {
@@ -4132,6 +4135,36 @@ export function patternReadOperands(name: string, args: ShellWord[]): ShellWord[
     }
   }
   return [...fileOptValues, ...(patternOption ? paths : paths.slice(1))]
+}
+
+export function gitGrepOperands(args: ShellWord[]): ShellWord[] {
+  const sep = args.findIndex((w) => w.value === '--')
+  const before = sep < 0 ? args : args.slice(0, sep)
+  const patterns = new Set<ShellWord>()
+  const drop = (w: ShellWord | undefined): boolean => {
+    if (!w || (!w.quoted && hasActiveGlob(w.pattern)) || w.hasExpansion || w.procSub || w.value.includes('\u0000')) return false
+    patterns.add(w)
+    return true
+  }
+  let named = false
+  let i = 0
+  for (; i < before.length; i++) {
+    const a = before[i]!.value
+    if (/^[()]$/.test(a) || /^-\d+$/.test(a)) continue
+    if (!a.startsWith('-') || a === '-') break
+    if (/^--(?:text|ignore-case|word-regexp|invert-match|full-name|extended-regexp|basic-regexp|perl-regexp|fixed-strings|line-number|column|files-with-matches|name-only|files-without-match|null|only-matching|count|colou?r(?:=\w+)?|no-colou?r|break|heading|show-function|function-context|quiet|cached|untracked|no-index|exclude-standard|no-exclude-standard|recurse-submodules|textconv|no-textconv|all-match|and|or|not|(?:max-depth|max-count|threads|context|after-context|before-context)=\d+)$/.test(a)) continue
+    if (/^--(?:max-depth|max-count|threads|context|after-context|before-context)$/.test(a)) { i++; continue }
+    const cluster = /^-([aIiwvhHEGPFnlLczpWqro]*)(?:([ABCm])(\d*)|(e)(.*))?$/s.exec(a)
+    if (!cluster) return args
+    if (cluster[2] && !cluster[3]) i++
+    if (!cluster[4]) continue
+    named = true
+    if (cluster[5]) patterns.add(before[i]!)
+    else if (!drop(before[++i])) return args
+  }
+  const rest = before.slice(i)
+  if (!named && (!rest.length || rest.some((w) => /^-./.test(w.value)) || !drop(rest[0]))) return args
+  return args.filter((w) => !patterns.has(w))
 }
 
 export function canonicalProcPath(path: string): string {
@@ -6212,6 +6245,60 @@ function pipedText(pipe: Pipeline, pipeIndex: number, scope: Scope): string | nu
   return scope.stdin?.code ?? null
 }
 
+function psPlainExpression(raw: string): boolean {
+  let left = raw.trim()
+  while (left) {
+    const m = /^(?:\s+|[-+*\/%,()]|\d+(?:\.\d+)?|'[^'\u2018-\u201b]*'|"[^"`$\u201c-\u201e]*"|\[math\]::[a-z]\w*|\$[a-z_]\w*(?![\w:])|\.([a-z_]\w*)(\()?|\[(?:-?\d+|\$[a-z_]\w*)\])/i.exec(left)
+    if (!m || (m[2] && !psSafeMethod(m[1]!))) return false
+    left = left.slice(m[0].length)
+  }
+  return !/\$(?:executioncontext|host|pscmdlet|myinvocation|this)\b/i.test(raw)
+}
+
+function psSafeMethod(name: string): boolean {
+  return /^(?:substring|contains|replace|split|trim|trimstart|trimend|startswith|endswith|indexof|lastindexof|padleft|padright|toupper|tolower|toupperinvariant|tolowerinvariant|add(?:days|hours|minutes|seconds|milliseconds|months|years|ticks))$/i.test(name)
+}
+
+function psSafeCall(chain: PsChain, idx: number, stage: Stage, scope: Scope): boolean {
+  const step = chain.steps[idx]!
+  const text = scope.budget.text?.replace(/[`'"]/g, '')
+  if (!text || scope.budget.handedOn || !text.includes(stage.source.replace(/[`'"]/g, '')) ||
+    /\b(?:class|enum|using|add-member|add-type|update-typedata|new-module|import-module|ipmo|typeaccelerators|scriptmethod|new-object)\b/i.test(text)) return false
+  const head = stage.words[0]
+  if (stage.callOp || stage.dotSource || (!head && chain.receiverKind !== 'group')) return false
+  if (head && !head.quoted &&!/^(?:[$[\d(\u0000]|(?:return|write-output|write-host)$)/i.test(head.value)) return false
+  if (step.name === undefined || !step.args?.every((a) => psPlainExpression(a.raw))) return false
+  const typed = chain.receiverKind === 'type'
+  if (typed) {
+    const type = chain.receiver.toLowerCase().replace(/^system\./, '')
+    if (!/^(?:math|string|datetime)$/.test(type) || chain.steps[0]!.op !== '::') return false
+    if (idx === 0) {
+      return type === 'math' || (type === 'string' ? /^(?:format|join|concat|compare|equals|isnullorempty|isnullorwhitespace)$/i
+        : /^(?:parse|parseexact|fromfiletime|fromfiletimeutc|frombinary|daysinmonth|isleapyear|specifykind|compare)$/i).test(step.name)
+    }
+  } else if (chain.receiverKind === 'var') {
+    if (PS_ENGINE_VARS.has(chain.receiver) && !/^(?:_|psitem)$/.test(chain.receiver)) return false
+  } else if (chain.receiverKind === 'group') {
+    const raw = (chain.receiverRaw ?? '').trim()
+    if (!/^get-date$/i.test(raw) && !psPlainExpression(raw)) return false
+  } else return false
+  if (step.op !== '.' || !psSafeMethod(step.name)) return false
+  if (chain.steps.slice(typed ? 1 : 0, idx).some((s) => s.op === '::' || (s.op === '.' && (s.name === undefined || (s.args !== undefined && !psSafeMethod(s.name)))))) return false
+  if (/^replace$/i.test(step.name) && /\b(?:fileinfo|get-item|gi|get-childitem|gci|dir|ls)\b/i.test(text)) {
+    const before = chain.steps[idx - 1]
+    return !!before?.name && (before.args !== undefined || /^(?:name|basename|fullname|extension|directoryname|commandline|line|path|message)$/i.test(before.name))
+  }
+  return true
+}
+
+function psHandsOn(stage: Stage): boolean {
+  if (stage.shell !== 'powershell') return false
+  if (stage.callOp || stage.dotSource) return true
+  const head = stage.words[0]
+  return !!head && !head.quoted && !/^[$[\d(\u0000]/.test(head.value) &&
+    !/^(?:if|elseif|else|while|until|do|for|foreach|switch|return|try|catch|finally|echo|write|%|\?|where|select|sort|measure|(?:foreach|where|select|sort|measure|group)-object|write-(?:output|host))$/i.test(head.value)
+}
+
 function screenPsChain(
   chain: PsChain,
   stage: Stage,
@@ -6359,7 +6446,7 @@ function screenPsChain(
       const val = argTexts[1]
       scope.vars.set('env:' + name.toLowerCase(), val !== undefined ? { value: val } : { dynamic: true })
     } else {
-      if (hasDynamic) {
+      if (hasDynamic && !psSafeCall(chain, idx, stage, scope)) {
         fail('dynamic argument to PowerShell method ' + (stepName ?? 'call'))
         return
       }
@@ -7735,14 +7822,20 @@ function normalize(script: Script, depth: number, scope: Scope): Script {
     const forked = pipe.length > 1 && (pipe[0]!.shell === 'bash' || pipe[0]!.shell === 'cmd')
     pipe.forEach((s, i) => {
       const keepLast = i === pipe.length - 1 && s.shell === 'bash' && (scope.posixDialect === 'zsh' || !!scope.lastpipe)
-      calls(s, pipe, i, depth, forked && !keepLast ? cloneSubshellScope(scope) : scope, script)
+      const handsOn = psHandsOn(s) ? 1 : 0
+      scope.budget.handedOn = (scope.budget.handedOn ?? 0) + handsOn
+      try {
+        calls(s, pipe, i, depth, forked && !keepLast ? cloneSubshellScope(scope) : scope, script)
+      } finally {
+        scope.budget.handedOn -= handsOn
+      }
     })
   }
   return script
 }
 
 export function commandScript(command: string, shell = shellOf(command), until?: number): Script {
-  return normalize(parseShell(command, shell, until), 0, newScope(until))
+  return normalize(parseShell(command, shell, until), 0, newScope(until, command))
 }
 
 function broadPathspec(arg: string, literal: boolean, windowsShell: boolean): boolean {

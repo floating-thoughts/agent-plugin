@@ -52,6 +52,28 @@ export function takeRouteHint(): string | null {
   return h
 }
 
+const planFolders = new Set<string>()
+const planDoneKeys = new Set<string>()
+let planDoneNew = 0
+
+export const planDoneSeen = (folder: string): boolean => planFolders.has(folder)
+
+export function notePlanDone(folder: string, done: readonly string[]): void {
+  const first = !planFolders.has(folder)
+  planFolders.add(folder)
+  for (const k of done) {
+    if (planDoneKeys.has(k)) continue
+    planDoneKeys.add(k)
+    if (!first) planDoneNew += 1
+  }
+}
+
+export function takePlanDone(): number {
+  const n = planDoneNew
+  planDoneNew = 0
+  return n
+}
+
 export function setCheckpointTool(name: string | null): void {
   checkpointTool = name
 }

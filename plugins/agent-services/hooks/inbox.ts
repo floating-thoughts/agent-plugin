@@ -299,10 +299,6 @@ export function inboxText(inbox: Inbox | null | undefined, opts: { stateError?: 
   return out.join('\n') + trouble
 }
 
-export function inboxIdleNote(prev: number | null, at: number, jobs: readonly Job[] | null | undefined, state: unknown): string | null {
-  return idleNoteOf(prev, at, jobs, state, null).note
-}
-
 export function idleNoteOf(prev: number | null, at: number, jobs: readonly Job[] | null | undefined, state: unknown, shown: readonly string[] | null): { note: string | null; keys: string[] } {
   const none = { note: null, keys: [] as string[] }
   try {

@@ -1,10 +1,10 @@
 import type { EngineInterface } from 'claude-code'
 import { receiptEvent } from './receipt'
-import { overNext, overOut } from './override'
+import { overNext, overOut, overrideLets } from './override'
 import { onRulesClear, RX_INPUT_MAX, RX_SOURCE_MAX, rulesLive, rulesTable } from './rules'
 import { vaultMask } from './vault'
 import { auditRecord } from './audit_log'
-import { envguardScreen } from './envguard'
+import { envguardCheck } from './envguard'
 import { commandScript, gitTakesEverything, psProgram, shellBase } from './shell_parse'
 import type { Pipeline, Script, Stage } from './shell_parse'
 
@@ -226,25 +226,37 @@ export function commandRule(command: string): { id: string; command: string; whe
 }
 
 export async function cmdguardBash($: EngineInterface, e: Obj, next: (e: Obj) => Promise<any>): Promise<any> {
-  const { script, deny: env } = envguardScreen(e)
+  let refusal: Obj | null
+  try {
+    refusal = await cmdguardRefusal($, e)
+  } catch {
+    refusal = { deny: 'agent-services note: the safety check could not process this command, so it was not run. Running the same command again may pass.' }
+  }
+  return refusal ?? next(e)
+}
+
+async function cmdguardRefusal($: EngineInterface, e: Obj): Promise<Obj | null> {
+  const { script, deny: env } = await envguardCheck($, e)
   if (env !== null || script === null) {
     void cmdguardAudit($, e).catch(() => {})
     return { deny: env ?? '' }
   }
-  await rulesLive()
-  let others: boolean | null = null
-  for (const { rule, command: hit } of matches(script)) {
-    if (rule.when === 'others_running') {
-      if (others === null) {
-        const list: Obj[] = await Promise.resolve($.agent.list()).catch(() => [])
-        others = (Array.isArray(list) ? list : []).some((a) => a?.status === 'running' && a?.id !== e?.agentId)
+  try {
+    await rulesLive()
+    let others: boolean | null = null
+    for (const { rule, command: hit } of matches(script)) {
+      if (rule.when === 'others_running') {
+        if (others === null) {
+          const list: Obj[] = await Promise.resolve($.agent.list()).catch(() => [])
+          others = (Array.isArray(list) ? list : []).some((a) => a?.status === 'running' && a?.id !== e?.agentId)
+        }
+        if (!others) continue
       }
-      if (!others) continue
+      await cmdguardAudit($, e)
+      return { deny: fill(String(rule.reason ?? ''), 'command', vaultMask(hit)) }
     }
-    await cmdguardAudit($, e)
-    return { deny: fill(String(rule.reason ?? ''), 'command', vaultMask(hit)) }
-  }
-  return next(e)
+  } catch {}
+  return null
 }
 
 async function cmdguardAudit($: EngineInterface, e: Obj): Promise<void> {
@@ -259,7 +271,7 @@ async function cmdguardAudit($: EngineInterface, e: Obj): Promise<void> {
       const n = Number(await $.clock.now())
       if (Number.isFinite(n)) at = n
     } catch {}
-    await auditRecord($, { at, session, agent: typeof agentId === 'string' ? agentId : null, rule: 'command_guard', kind: 'refuse', tool: String(tool ?? ''), input })
+    await auditRecord($, { at, session, agent: typeof agentId === 'string' ? agentId : null, rule: 'command_guard', kind: overrideLets(true) ? 'grant' : 'refuse', tool: String(tool ?? ''), input })
   } catch {}
 }
 
