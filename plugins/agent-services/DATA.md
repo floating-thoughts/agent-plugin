@@ -12,6 +12,8 @@ the request log on this computer: each request as sent, with its answer (the las
   contents, paths or tool output. The service answers and then discards them, apart from the records in section 2.
   It keeps counts, ids, your account, the daily usage summaries (only after you turn them on) and IP addresses
   (hashed in its request log; in clear for about 15 minutes in its anti-abuse records).
+- The checkpoint judge (on by default) sends the last few turns to a small model through the session's own
+  Claude client, never to the service (section 1).
 - To protect the service, it logs access and usage (IP address, account id, device id, timestamps and usage events)
   to detect misuse, extraction of content and reverse engineering, and keeps that log for up to 24 months (section
   2).
@@ -30,6 +32,15 @@ of the service sees your IP address, the time and the size of each request, not 
 other address except this computer itself (once after an upgrade) and your own MCP servers' URLs for the MCP server
 check (below). The service refuses an unsealed request only when it comes through its network
 edge, as the plugin's requests do.
+
+**The checkpoint judge** (on by default; main conversation, signed in; off when `task_state` recorded your own
+checkpoint procedure): when a checkpoint suggestion waits, or a commit or completed todos may have ended a piece of
+work, a small model is asked whether now is a good moment. It gets your last few prompts and replies (text only, tool
+calls cut short; served caps, now 4 prompts and 6,000 characters) through the session's own Claude client, not the
+service, at the session's cost (now at most 40 calls a session, counted in the plugin store under the session id
+hashed). Only its answer (now or later) is kept, in memory;
+a suggestion it timed says how to turn it off. `/agent-services checkpoint judge off` turns it off; suggestions then
+follow the counters alone.
 
 **Every signed request** carries your account id, this device's id (`dev_` and 16 hex digits), a SHA-256 hash of
 your Claude account id (read from `~/.claude.json`), a time stamp, a random nonce and a device signature.
@@ -138,14 +149,14 @@ None of this is sent, except as listed in section 1.
 
 | Where | What |
 |---|---|
-| Claude Code's plugin store (a JSON file under `~/.claude`) | the sign-in credential in plain text (token, next token during a rotation, device key; any program running as you can read it), account and device id, plan; your choices and switches (the savings record, setup done, the methods and routing levels, allowed models, the band's explanations, automatic updates, automatic methods approval with its last five approvals: time, version, text hashes, by whom; a "Don't ask again" to either offer); the last copy of the two served reliability tables (deleted at sign-out); the key for the project hash; day and checkpoint counters, cached savings figures; session ids and times to tell a resumed or ended session; the alert gate; the key and last mac of the local refusal log; each choice is kept for each account that signed in here; last 20 sign-outs (`info signouts`) |
+| Claude Code's plugin store (a JSON file under `~/.claude`) | the sign-in credential in plain text (token, next token during a rotation, device key; any program running as you can read it), account and device id, plan; your choices and switches (the savings record, setup done, the methods and routing levels, allowed models, the band's explanations, the checkpoint judge and its call count per session, automatic updates, automatic methods approval with its last five approvals: time, version, text hashes, by whom; a "Don't ask again" to either offer); the last copy of the two served reliability tables (deleted at sign-out); the key for the project hash; day and checkpoint counters, cached savings figures; session ids and times to tell a resumed or ended session; the alert gate; the key and last mac of the local refusal log; each choice is kept for each account that signed in here; last 20 sign-outs (`info signouts`) |
 | `~/.agent-services/services/device.json` | this computer's device id (not a sign-in on its own); a reinstall of the plugin keeps it |
 | `~/.agent-services/services/outbox/<day>-<session>.jsonl` | the request log: each request as sent (codes, tokens and member emails blanked) and its answer, and each call the model made to this plugin's tools; 90 days, at most 2 MiB a file |
 | `~/.agent-services/dashboard/`, `boss/`, `services/*.json` | your savings page (an admin's board) and its publish state; `plugin-update.json` (the update check and the automatic update's last try and failures; in the plugin's data folder if Claude Code gives one); `asked.json` (when a setup question was last asked); `time-days.json` (per-day usage figures) |
 | `~/.agent-services/methods.md` and its sibling files | the working-methods text, the pending, last seen and previous texts, and up to five earlier approved texts (`methods.approved.1.md` to `.5.md`) |
 | `~/.agent-services/kits/<key>/<version>/` | the files of a toolbox pack version, downloaded only when the model calls the `toolbox` tool with `files` true. Each file's path, size and SHA-256 is checked before writing; a saved version is never overwritten. The plugin never runs or installs these files; Claude runs a script only with its own tools, under your permissions. The request log keeps paths, sizes and SHA-256, not its content. `/agent-services remove` empties these files |
 | `~/.claude/CLAUDE.md` | one marked line importing `methods.md`, only at `methods on` |
-| `.agent/` in a project | written by the plugin: `task-state.json` and `.md` (tasks, side effects by key, placeholders, your open questions, the features your own rules cover), `jobs.json` (background jobs: id, kind, first 120 characters of the description, status, times), `evidence.json` (test and build runs: program name, pass or fail, times, a hash of the command), `audit.jsonl` (one hashed line per refusal of the plugin's rules, no command or text), `handover.md`, and a `.gitignore` (only when `.agent/` has none). Appended only by the `task_state` tool: `lessons.md` (op `lesson`) and `pending.md` (op `ask` adds a line; op `answer` ticks it and adds the answer). Read only: `test-lock.json` and `steps.json`; the `deliver` draft runs read-only git commands. Nothing of it is sent |
+| `.agent/` in a project | written by the plugin: `task-state.json` and `.md` (tasks, side effects by key, placeholders, your open questions, the features your own rules cover), `jobs.json` (background jobs: id, kind, first 120 characters of the description, status, times), `evidence.json` (test and build runs: program name, pass or fail, times, a hash of the command), `audit.jsonl` (one hashed line per refusal of the plugin's rules, no command or text), `handover.md`, and a `.gitignore` (only when `.agent/` has none). Appended only by the `task_state` tool: `lessons.md` (op `lesson`) and `pending.md` (op `ask` adds a line; op `answer` ticks it and adds the answer). Written by op `deliver`: `deliveries/<date>-<task>.md`, the draft delivery report (a new file per delivery: the changed files from git, check runs, recent decisions, review status). Read only: `test-lock.json` and `steps.json`; the `deliver` draft runs read-only git commands. Nothing of it is sent |
 | `agent-state.md` in a project | read: the plan (a line per step with its dependencies and optional `owns:` file globs) and the phase; written only by the `task_state` plan ops (`plan_goal` the goal, `plan_add` and `plan_set` one step line, `plan_run` the first line), every other line kept |
 | `decisions.md` in a project (`notes.md` when only that exists) | one line appended each time Claude calls `task_state` op `decide`; never rewritten |
 | `refs/agent-services/snap/<id>` in a project's git repository | working-tree snapshots taken when a prompt of yours starts (labelled in the undo list by the prompt's first 60 characters, secrets masked), before background subagents start and after turns that changed state; the newest 50 kept; never pushed by a normal branch push (a `git push --mirror` would send them) |
@@ -195,6 +206,7 @@ Served methods are plain text you can read and quote within your own organisatio
 | subagent routing, the weekly usage line and the spawn-time gates | `/agent-services routing off` (back: `routing suggest`, the default, or `routing strict`) |
 | automatic updates; automatic methods approval | `/agent-services update auto off`; `/agent-services methods auto off` (both off by default; only you turn them on) |
 | the band's hover explanations | `/agent-services explain off` (back: `explain on`; nothing is sent either way) |
+| the checkpoint judge (the last few turns sent to a small model through the session's own Claude client) | `/agent-services checkpoint judge off` (back: `checkpoint judge on`) |
 | everything on this computer | `/agent-services remove`, then `claude plugin uninstall agent-services@agent-plugin` |
 
 `/agent-services remove` signs out, takes the agent-services line out of your CLAUDE.md, empties the session's

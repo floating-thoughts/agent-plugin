@@ -14,6 +14,7 @@ import { GATE_NOTICES, LOCKED_LINE, PAUSED_LINE as SIGN_IN_LINE, PLAN_NOTICE } f
 import { checkpointToolName, explicitFor, noteCallBrief, noteCallExplicit, noteCallRoute, noteRouteHint, setTableAsk, userAskedOverride, userAskedReview } from './flow_state'
 import { ADVICE_LABEL, adviceIn, takeTurn } from './delegate'
 import { nudgeShown } from './checkpoint_nudge'
+import { judgeGate, judgePrompt, judgeServer, judgeSignedOut, judgeTurnNow } from './checkpoint_judge'
 import { RX_INPUT_MAX, servedRegex } from './rules'
 import { companyIndex, companyKey } from './sealed_wire'
 
@@ -282,6 +283,7 @@ class Session {
   pendingContext: string[] | null = null
   advised = false
   restored = false
+  judgeMark = 0
   inflight = false
   mainModel: string | null = null
   models = new Map<string, string>()
@@ -304,6 +306,7 @@ class Session {
     this.pendingContext = null
     this.advised = false
     this.restored = true
+    this.judgeMark = 0
   }
 }
 
@@ -532,6 +535,7 @@ export class Core {
     } else {
       const s = this.sessionsMap.get(sid)
       if (s) s.pendingContext = null
+      judgeSignedOut()
     }
     return answer()
   }
@@ -603,9 +607,14 @@ export class Core {
     const ctx = s.pendingContext
     s.pendingContext = null
     if (ctx && ctx.length) {
+      const g = judgeGate()
+      if (g.hold) {
+        s.pendingContext = ctx
+        return null
+      }
       s.advised = true
       nudgeShown()
-      return answer('inject', { context: [...ctx], notice: CHECKPOINT_SHOWN })
+      return answer('inject', { context: g.line ? [...ctx, g.line] : [...ctx], notice: CHECKPOINT_SHOWN })
     }
     return null
   }
@@ -777,10 +786,17 @@ export class Core {
     const pct = isInt(ct) && isInt(cw) && cw > 0 ? (100 * ct) / cw : 0
     s.turns += 1
     const turn = takeTurn()
-    if (s.inflight) return answer()
+    const done = s.commits + s.todosDone
+    const milestone = done > s.judgeMark
+    s.judgeMark = done
+    const jt = judgeTurnNow()
+    if (s.inflight) {
+      judgeServer(jt, s.pendingContext !== null, milestone)
+      return answer()
+    }
     s.inflight = true
     const tokens = isInt(ct) && ct >= 0 ? ct : null
-    this.spawn(() => this.checkpoint(s, sid, pct, tokens, turn))
+    this.spawn(() => this.checkpoint(s, sid, pct, tokens, turn).finally(() => judgeServer(jt, s.pendingContext !== null, milestone)))
     return answer()
   }
 
@@ -794,6 +810,7 @@ export class Core {
         s.toolCalls += isInt(old.tool_calls) ? old.tool_calls : 0
         s.todosDone += isInt(old.todos_done) ? old.todos_done : 0
         s.commits += isInt(old.commits) ? old.commits : 0
+        s.judgeMark += (isInt(old.commits) ? old.commits : 0) + (isInt(old.todos_done) ? old.todos_done : 0)
         s.base = old.base
       }
       s.restored = true
@@ -829,6 +846,7 @@ export class Core {
 
   private onPrompt(e: Ev): Answer {
     const s = this.state(e)
+    if (e.agent === null) judgePrompt()
     return this.deliver(s, e) ?? answer()
   }
 

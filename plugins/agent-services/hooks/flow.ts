@@ -21,7 +21,8 @@ import { watchEnsureTick } from './watch'
 import { NOTE_LABEL } from './review'
 import { readPlan } from './plan_file'
 import { globMatch } from './glob'
-import { nudgeCompacted, nudgeLoad, nudgeNotes, nudgePrompt, nudgeSave, nudgeTurnEnd } from './checkpoint_nudge'
+import { nudgeCompacted, nudgeJudgeFacts, nudgeLoad, nudgeNotes, nudgePrompt, nudgeSave, nudgeTurnEnd } from './checkpoint_nudge'
+import { judgeTurn, judgeTurnStart } from './checkpoint_judge'
 import { recallStart } from './recall'
 
 type Obj = Record<string, any>
@@ -261,6 +262,7 @@ async function lockCheck($: EngineInterface, e: Obj, rt?: Ready): Promise<string
 async function turnEnd($: EngineInterface, e: Obj): Promise<void> {
   stallTurnEnd(e)
   await checkpointTurnEnd($, e.reason)
+  judgeTurnStart()
   if (e.reason === 'answer') await nudgeTurn($)
   await refreshPending($)
   const stepsText = (await readPlan($, [STEPS_FILE]))?.text ?? null
@@ -281,6 +283,7 @@ async function nudgeTurn($: EngineInterface): Promise<void> {
     tokens = typeof t === 'number' ? t : null
   } catch {}
   nudgeTurnEnd(Date.now(), tokens)
+  void judgeTurn($, () => nudgeJudgeFacts(tokens))
 }
 
 export async function flowSessionStart($: EngineInterface, e: Obj, next: (e: Obj) => Promise<Obj>): Promise<Obj> {

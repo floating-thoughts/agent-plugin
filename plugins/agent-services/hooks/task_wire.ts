@@ -219,7 +219,7 @@ export async function taskStateTool($: EngineInterface, e: Obj): Promise<{ resul
     let more = ''
     if (input.op === 'ask' && /^Question \S+ recorded/.test(answer)) more = await pendingAsked($, r.state, /^Question (\S+) recorded/.exec(answer)![1]!, String(input.undo ?? ''))
     if (input.op === 'answer' && /^Recorded the answer to /.test(answer)) more = await pendingTicked($, r.state, String(input.id ?? '').trim())
-    if (input.op === 'deliver' && /recorded as delivered/.test(answer)) more = `\n${await deliveryDraftOf($, r.state, /^Task (\S+) recorded/.exec(answer)?.[1] ?? '')}`
+    if (input.op === 'deliver' && /recorded as delivered/.test(answer)) more = await deliverySaved($, r.state, /^Task (\S+) recorded/.exec(answer)?.[1] ?? '')
     return { result: `${warn}${answer}${r.note ? ` ${r.note}` : ''}${tail}${proof ? ` ${proof.text}` : ''}${more}` }
   } catch (err) {
     return { result: `The task state could not be changed (${errorBrief(err, maskText)}); carry on without it.` }
@@ -747,6 +747,38 @@ async function deliveryDraftOf($: EngineInterface, state: TaskState, taskId: str
     })
   } catch {
     return ''
+  }
+}
+
+export async function deliveryPath($: EngineInterface, dir: string, taskId: string, now = new Date()): Promise<string | null> {
+  const name = taskId.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'task'
+  const p2 = (n: number) => String(n).padStart(2, '0')
+  const day = `${now.getFullYear()}-${p2(now.getMonth() + 1)}-${p2(now.getDate())}`
+  const stem = `${dir.replace(/[\\/]+$/, '')}/.agent/deliveries/${day}-${name}`
+  for (let n = 1; n <= 99; n++) {
+    const path = n === 1 ? `${stem}.md` : `${stem}-${n}.md`
+    if (!(await $.fs.exists(path).catch(() => false))) return path
+  }
+  return null
+}
+
+async function deliverySaved($: EngineInterface, state: TaskState, taskId: string): Promise<string> {
+  const draft = await deliveryDraftOf($, state, taskId)
+  if (!draft) return ''
+  try {
+    const dir = await projectWriteDir($)
+    if (!dir) return `\n${draft}`
+    const path = await deliveryPath($, dir, taskId)
+    if (!path) return ` The draft delivery report could not be saved (99 reports of that name today); here it is:\n${draft}`
+    const w = await writeChecked($, path, (old) => old !== null
+      ? { refuse: 'a report of that name exists' }
+      : { text: `${draft}\n`, answer: 'saved' })
+    if (!w.wrote) return ` The draft delivery report could not be saved (${w.answer}); here it is, complete it and keep it out of your reply:\n${draft}`
+    return ` The draft delivery report is saved in ${path} (agent-services). Complete its <write: ...> parts by editing that ` +
+      'file, then reply with only the conclusion: a few plain sentences on what was done, the result (failures and skipped ' +
+      `steps said plainly) and what the user must do next, plus the path ${path}; do not paste the report into the chat.`
+  } catch (err) {
+    return ` The draft delivery report could not be saved (${errorBrief(err, maskText)}); here it is:\n${draft}`
   }
 }
 
