@@ -142,8 +142,13 @@ async function pushStatus(r: Runtime, account: string): Promise<Result> {
   return result
 }
 
+const WHY: Readonly<Record<string, string>> = {
+  not_in_plan: ' The service answered that this account has no goal push; "status" of the setup tool shows the sign-in and the plan.',
+  bad_request: ' push_start needs goal and done_criteria; push_progress needs progress, and evidence with goal_reached true; each at most 1,000 characters.',
+}
+
 function toolResult(r: Result): string {
-  return r.ok ? JSON.stringify(r.body) : `Goal push request failed (${r.error ?? 'unavailable'}).`
+  return r.ok ? JSON.stringify(r.body) : `Goal push request failed (${r.error ?? 'unavailable'}).${WHY[r.error ?? ''] ?? ''}`
 }
 
 async function startGoalPush($: EngineInterface, r: Runtime, account: string, input: Input, mask: (s: string) => string): Promise<string> {

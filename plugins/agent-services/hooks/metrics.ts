@@ -1,6 +1,7 @@
+import { runsIn } from './core'
 import { utf8 } from './e2e'
 import { cmpTuple, isObj, localDay, parseIso, plusDays, pyRound, ref } from './pyfmt'
-import { bare, matches, normModel, parseLine } from './transcripts'
+import { bare, isGpt, matches, normModel, parseLine } from './transcripts'
 import type { Facts, Prices } from './transcripts'
 
 export { cmpTuple, hmacSha256, localDay, parseIso, plusDays, pyFixed, pyRound, pySum, ref } from './pyfmt'
@@ -44,7 +45,6 @@ export function releaseVersion(v: string | null | undefined): string {
   return /^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$/.test(v) && v.length <= 40 ? v : '0.0.0-dev'
 }
 export const BACKFILL_DAYS = 30
-export const HARNESS = 'claude-code'
 export const BODY_BYTES = 65536
 export const MAX_TASK_ROWS = 500
 export const MAX_ROUTE_ROWS = 100
@@ -114,7 +114,8 @@ export function readEvents(events: unknown[]): SavingsEvent[] {
 }
 
 export const isLong = (model: string, prompt: number, prices: Prices): boolean =>
-  (prices.long_prompt ?? []).some((t: Obj) => matches(bare(model), t.prefix) && prompt > t.over)
+  (prices.long_prompt ?? []).some((t: Obj) => matches(bare(model), t.prefix) && prompt > t.over) ||
+  (isGpt(model, prices) && (prices.openai[bare(model)].long_context ?? []).some((t: Obj) => prompt > t.over))
 
 export function counters(events: SavingsEvent[], day: string, prices: Prices): Obj {
   const route = new Map<string, Obj>()
@@ -234,7 +235,7 @@ export function dailyBody(day: string, input: DailyInput): Obj {
       output_tokens: b.output_tokens,
       cache_read_tokens: b.cache_read_tokens,
       cache_write_tokens: b.cache_write_tokens,
-      api_usd: pyRound(b.api_usd, 6),
+      api_usd: isGpt(model, prices) ? 0 : pyRound(b.api_usd, 6),
     })
   }
   const groups = new Map<string, { key: [string, string, string]; n: number }>()
@@ -266,7 +267,7 @@ export function dailyBody(day: string, input: DailyInput): Obj {
   }
   const sessions = Object.keys(perKind)
     .sort()
-    .map((kind) => ({ kind, harness: HARNESS, count: perKind[kind] }))
+    .map((kind) => ({ kind, harness: runsIn.harness, count: perKind[kind] }))
   const body: Obj = {
     day,
     client_version: releaseVersion(input.clientVersion),

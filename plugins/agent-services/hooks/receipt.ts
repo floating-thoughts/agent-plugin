@@ -1,5 +1,5 @@
 import type { KV } from './store'
-import { KEEP_DAYS, localDay, RECEIPT_PREFIX, sessionKey } from './counters'
+import { KEEP_DAYS, localDay, RECEIPT_PREFIX, sessionKey, type RunUsage } from './counters'
 import { plusDays } from './pyfmt'
 import { cheaper, riskyBlocked } from './summary'
 import { isRemoved } from './remove'
@@ -95,14 +95,14 @@ export function receiptSpawn(id: string, model: unknown): void {
   if (b.runs.size > MAX_EVENTS) b.runs.delete(b.runs.keys().next().value!)
 }
 
-export function receiptUsage(id: string, model: string, u: Record<string, number>, main: string | null): void {
+export function receiptUsage(id: string, model: string, u: RunUsage, main: string | null, requests: RunUsage[] = [u]): void {
   const b = active
   const run = b?.runs.get(id)
   if (!b || !run) return
   b.runs.delete(id)
   b.writes = b.writes.then(async () => {
-    const counts = { input: u.input!, output: u.output!, cacheRead: u.cache_read!, cacheWrite5m: u.cache_write!, cacheWrite1h: 0 }
-    const price = runSaving([{ model, counts }], main, PRICES, overheadTokens(await b.methods()))
+    const entries = requests.map((u) => ({ model, counts: { input: u.input, output: u.output, cacheRead: u.cache_read, cacheWrite5m: u.cache_write, cacheWrite1h: 0 } }))
+    const price = runSaving(entries, main, PRICES, overheadTokens(await b.methods()))
     if (!price || !Number.isFinite(price.usd)) return
     run.row[2] = Math.round(price.usd * 1e6)
     schedule(b, run.day)

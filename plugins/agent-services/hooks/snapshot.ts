@@ -819,7 +819,8 @@ async function undoNow($: EngineInterface, args: readonly string[]): Promise<str
     const words = args.map((a) => String(a).trim()).filter(Boolean)
     const apply = words.includes('--apply')
     const skip = words.includes('--skip-changed')
-    const unknown = words.filter((w) => w.startsWith('-') && w !== '--apply' && w !== '--skip-changed')
+    const over = !skip && words.includes('--overwrite')
+    const unknown = words.filter((w) => w.startsWith('-') && !['--apply', '--skip-changed', '--overwrite'].includes(w))
     const ids = words.filter((w) => !w.startsWith('-'))
     if (unknown.length || ids.length > 1) return 'Undo: the id must be one snapshot id from the list (call undo without an id for the list).'
     const repo = await repoOf($)
@@ -847,7 +848,7 @@ async function undoNow($: EngineInterface, args: readonly string[]): Promise<str
     if (target === null) return 'Undo: git could not read the snapshot tree; nothing was changed.'
     const now = await capture($, repo, target)
     if ('skipped' in now) return `Undo: the working tree could not be read (${now.skipped}); nothing was changed.`
-    const changes = await diffNames($, repo.root, snap.tree, now.tree)
+    const changes = (await diffNames($, repo.root, snap.tree, now.tree))?.filter((c) => c.status !== 'A' || !/(?:^|\/)\.agent\/\.gitignore$/.test(c.path)) ?? null
     const preview = apply ? dryRun.get(id) : undefined
     const base = next?.tree ?? preview?.tree
     const later = base && base !== now.tree ? await diffNames($, repo.root, base, now.tree) : []
@@ -926,19 +927,20 @@ async function undoNow($: EngineInterface, args: readonly string[]): Promise<str
       if (rows.length > SNAP_LIST_MAX) out.push(`  ... and ${rows.length - SNAP_LIST_MAX} more`)
       if (plan.uncaptured.length) out.push(`Left as they are (on disk but in no snapshot: ignored or too large): ${plan.uncaptured.slice(0, 20).join(', ')}`)
       if (unsafe.size) out.push(`Left as they are (unsafe snapshot paths): ${[...unsafe].slice(0, 20).join(', ')}`)
-      if (plan.conflicts.length) out.push(`[changed later]: ${laterWhy}; apply refuses while there are any, skip_changed true leaves them as they are.`)
+      if (plan.conflicts.length) out.push(`[changed later]: ${laterWhy}; apply refuses while there are any: skip_changed true leaves them as they are, overwrite true restores them too.`)
       if (busy) out.push(`Apply refuses now: ${busyWhy}. Finish or abort it first (for example git ${busy.op.split(' ')[0]} --continue or --abort).`)
-      out.push(`This was a dry run. To restore: call undo with this id and apply true${plan.conflicts.length ? ' (and skip_changed true)' : ''}. The current state is saved as a snapshot first.`)
+      out.push(`This was a dry run. To restore: call undo with this id and apply true${plan.conflicts.length ? plan.conflicts.length < total ? ' (and skip_changed true or overwrite true)' : ' and overwrite true' : ''}. The current state is saved as a snapshot first.`)
       return out.join('\n')
     }
     if (busy) {
       return `Not restored: ${busyWhy}. Restoring files in the middle of it could mix the two. Nothing was changed. ` +
         'Finish or abort that operation first, then call undo with this id again (the dry run first).'
     }
-    if (plan.conflicts.length && !skip) {
+    if (plan.conflicts.length && !skip && !over) {
       return `Not restored: ${plan.conflicts.length} file${plan.conflicts.length === 1 ? ' was' : 's were'} ${laterWhy}: ` +
         `${plan.conflicts.slice(0, 20).join(', ')}${plan.conflicts.length > 20 ? ', ...' : ''}. Nothing was changed. Call ` +
-        'undo with this id, apply true and skip_changed true to restore the others and leave those as they are.'
+        'undo with this id, apply true and ' + (plan.conflicts.length < total ? 'skip_changed true to restore the others and leave those as they are, or ' : '') +
+        'overwrite true to restore those too: their current state is saved as a snapshot first.'
     }
     const skipSet = skip ? conflict : new Set<string>()
     const write = [...plan.restore, ...plan.recreate].filter((p) => !skipSet.has(p))
@@ -1008,7 +1010,7 @@ export async function undoTool($: EngineInterface, e: Obj): Promise<{ result: st
     if (apply && id && !dryRun.has(id)) {
       return { result: `Not restored: look at what snapshot ${oneLine(id, 40)} would change first (call undo with the id and without apply).` }
     }
-    const words = [id, ...(apply && id ? ['--apply'] : []), ...(e.skip_changed === true ? ['--skip-changed'] : [])]
+    const words = [id, ...(apply && id ? ['--apply'] : []), ...(e.skip_changed === true ? ['--skip-changed'] : []), ...(e.overwrite === true ? ['--overwrite'] : [])]
     const result = await undoCommand($, words)
     return { result }
   } catch {

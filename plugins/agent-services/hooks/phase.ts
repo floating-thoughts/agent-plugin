@@ -1,6 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 import { isAbsPath, normPath, normpath } from './paths'
 import { canAsk } from './choice'
+import { runsIn } from './core'
 import { levelNow, methodsActive, queueNotice, seenVersion } from './methods'
 import type { Level } from './methods'
 import { forgetSlot, sameAsLast } from './quiet'
@@ -10,10 +11,12 @@ import { ToolboxPush } from './toolbox'
 import { runLimitsAgain } from './run_limits'
 import { watchAgain } from './watch'
 import { ADVICE_LABEL } from './delegate'
+import { jitAgain } from './just_in_time'
 import { SOURCE_NOTE } from './guard'
 import { failureHintIndex } from './failure_hint'
 import { equivalentOf, parseTaskState } from './task_state'
 import { overrideLets } from './override'
+import { labelLine } from './plan_file'
 export { methodsStart } from './methods'
 
 export const STATE_FILE = 'agent-state.md'
@@ -27,16 +30,54 @@ export type PhaseState = { exists: boolean; phase: 'planning' | 'running'; goal:
 type Read = (path: string) => Promise<string | null>
 type Obj = Record<string, unknown>
 
-export function parseState(text: string | null): PhaseState {
+export const PLAN_FILES: readonly string[] = ['PLAN.md', 'plan.md', 'TODO.md']
+export type PlanKind = 'state' | 'plan' | 'todo'
+
+export function planKind(path: string): PlanKind | null {
+  const name = path.slice(path.lastIndexOf('/') + 1).toLowerCase()
+  return name === STATE_FILE ? 'state' : name === 'plan.md' ? 'plan' : name === 'todo.md' ? 'todo' : null
+}
+
+export function stepMark(item: string): 'done' | 'running' | 'open' {
+  if (/^\[[xX]\]|\(done\)$/i.test(item)) return 'done'
+  return /^\[(?:~|>|in progress)\]|^\(in progress\)|\(in progress\)$/i.test(item) ? 'running' : 'open'
+}
+
+export function allDone(plan: readonly string[]): boolean {
+  return plan.length > 0 && plan.every((l) => stepMark(l) === 'done')
+}
+
+function tableStep(line: string, next: string | undefined): string | null {
+  const row = (l: string | undefined) => /^\s*\|.*\|\s*$/.test(l ?? '')
+  const rule = (l: string | undefined) => row(l) && /^[\s|:-]+$/.test(l!)
+  if (!row(line) || rule(line) || rule(next)) return null
+  const cells = line.trim().slice(1, -1).split('|').map((c) => c.trim())
+  const has = (rx: RegExp) => cells.some((c) => rx.test(c))
+  const mark = has(/^(?:\[[~>]\]|in progress|running|doing)$/i) ? '~' : has(/^(?:\[x\]|done|finished|completed?)$/i) ? 'x' : ' '
+  return `[${mark}] ${cells.filter(Boolean).join(' | ')}`
+}
+
+export function parseState(text: string | null, kind: PlanKind = 'state'): PhaseState {
   if (typeof text !== 'string') return { exists: false, phase: 'planning', goal: '', plan: [] }
   const lines = text.slice(0, 256 * 1024).split(/\r?\n/).filter((l) => l.length <= 500)
   const head = lines.find((l) => l.trim() !== '') ?? ''
   const m = /^phase\s*:\s*(planning|running)\s*$/i.exec(head.trim())
-  const phase = m && m[1]!.toLowerCase() === 'running' ? 'running' : 'planning'
   const goal: string[] = []
-  const plan: string[] = []
-  let section = ''
-  for (const line of lines) {
+  let plan: string[] = []
+  const rest = kind === 'state' ? '' : 'untitled'
+  let section = rest
+  let label = false
+  let aside = false
+  let fence = ''
+  const closes = new Map(lines.flatMap((l, i) => { const f = /^\s*(```|~~~)[`~\s]*$/.exec(l); return f ? [[f[1]!, i] as const] : [] }))
+  const own = kind === 'state' && !!m && lines.some((l) => /^\s{0,3}#{2,3}\s+plan\b/i.test(l))
+  const loose = new Set<number>()
+  const rows: string[] = []
+  let first = ''
+  for (const [i, line] of lines.entries()) {
+    const mark = own ? null : /^\s*(```|~~~)/.exec(line)
+    if (mark && (fence ? mark[1] === fence && /^[`~\s]*$/.test(line) : i < (closes.get(mark[1]!) ?? 0))) { fence = fence ? '' : mark[1]!; continue }
+    if (fence) continue
     const hm = /^\s{0,3}(#{1,6})\s+([\s\S]*)$/.exec(line)
     const h = hm && !/[\r\u2028\u2029]/.test(hm[2]!.trimEnd()) ? hm : null
     if (h && h[1]!.length <= 3) {
@@ -45,15 +86,42 @@ export function parseState(text: string | null): PhaseState {
       while (end > 0 && title[end - 1] === '#') end--
       title = title.slice(0, end).trimEnd()
       const t = h[1]!.length === 1 ? '' : title.toLowerCase()
-      section = /^goals?\b/.test(t) ? 'goal' : /^plan\b/.test(t) ? 'plan' : /^open questions?\b/.test(t) ? 'open questions' : ''
+      section = /^goals?\b/.test(t) ? 'goal' : /^plan\b/.test(t) || !own && /^steps\b/.test(t) ? 'plan' : /^open questions?\b/.test(t) ? 'open questions'
+        : h[1]!.length === 1 ? rest : ''
+      label = aside = false
+      if (h[1]!.length === 1) first ||= title
       continue
     }
     if (h) continue
+    const stateLine = !!m && line === head
+    const headed = section === 'plan' && !label
+    const l = stateLine || own ? null : labelLine(line, section, label, rest)
+    if (l) {
+      if (l.goal) goal.push(l.goal)
+      aside = !l.turns
+      if (l.turns && !headed) {
+        section = l.section
+        label = l.opened
+        continue
+      }
+    }
+    if (!stateLine && line.trim() && !/^\s*(?:[-*+|]|\d{1,3}[.)] )/.test(line)) first ||= line.trim()
     if (section === 'goal' && line.trim()) goal.push(line.trim())
-    const item = section === 'plan' ? /^\s*(?:[-*+]|\d{1,3}[.)]) +(\S.*)$/.exec(line) : null
-    if (item) plan.push(item[1]!.trim())
+    const item = section === 'plan' || section === 'untitled' ? /^\s*(?:[-*+]|\d{1,3}[.)]) +(\S.*)$/.exec(line) : null
+    const row = !item && (section === 'plan' || section === 'untitled') ? tableStep(line, lines[i + 1]) : null
+    if (row && own) rows.push(row)
+    const step = item ? item[1]!.trim() : own ? null : row
+    const sure = section === 'plan' && !aside || !!step && (stepMark(step) !== 'open' || !!item && /^\[ \]/.test(step))
+    if (step && !sure && headed) loose.add(plan.length)
+    if (step && (sure || headed)) plan.push(step)
   }
-  return { exists: true, phase, goal: goal.join('\n'), plan }
+  if (plan.some((s) => /^\[[ x~>]\]/i.test(s))) plan = plan.filter((_, i) => !loose.has(i))
+  if (!plan.length) plan = rows
+  const marks = new Set(plan.map(stepMark))
+  const running = m?.[1]!.toLowerCase() === 'running' ? kind === 'state' || !allDone(plan)
+    : marks.has('running') || kind !== 'todo' && marks.has('done') && marks.has('open')
+  if (running && !m && !goal.length && first) goal.push(first)
+  return { exists: true, phase: running ? 'running' : 'planning', goal: goal.join('\n'), plan }
 }
 
 export function gateState(s: PhaseState, level: GateLevel = 'on'): GateState {
@@ -63,6 +131,27 @@ export function gateState(s: PhaseState, level: GateLevel = 'on'): GateState {
 export function isRunning(s: PhaseState, level: GateLevel = 'suggest'): boolean {
   const v = knownVerdict(gateState(s, level))
   return v ? !v.hold : s.phase === 'running'
+}
+
+export function holdsPlan(state: string | null): boolean {
+  return /^\s*phase\s*:/i.test(state ?? '') || parseState(state).plan.length > 0
+}
+
+export async function planBeside(dir: string, state: string | null, read: Read): Promise<PhaseState | null> {
+  if (holdsPlan(state)) return null
+  let done: PhaseState | null = null
+  for (const name of PLAN_FILES) {
+    const s = parseState(await read(`${trimDir(dir)}/${name}`), planKind(name)!)
+    if (s.phase === 'running') return s
+    if (allDone(s.plan)) done ??= s
+  }
+  return done
+}
+
+async function planned(dir: string, read: Read): Promise<boolean> {
+  const text = await read(statePath(dir))
+  const s = parseState(text)
+  return s.phase === 'running' || allDone(s.plan) || await planBeside(dir, text, read) !== null
 }
 
 const trimDir = (p: string): string => normPath(p).replace(/\/+$/, '')
@@ -80,7 +169,7 @@ export function isStatePath(path: unknown, cwd: string): boolean {
     else parts.push(seg)
   }
   const full = parts.join('/').toLowerCase()
-  return full === statePath(cwd).toLowerCase() || full.startsWith(`${trimDir(cwd)}/.agent/`.toLowerCase())
+  return [STATE_FILE, ...PLAN_FILES].some((f) => full === `${trimDir(cwd)}/${f}`.toLowerCase()) || full.startsWith(`${trimDir(cwd)}/.agent/`.toLowerCase())
 }
 
 export function fillReason(reason: string, cwd: string): string {
@@ -185,6 +274,7 @@ async function gateCheck(tool: unknown, input: Obj, d: GateDeps): Promise<Check>
     const full = typeof target === 'string'
       ? normpath(isAbsPath(normPath(target)) ? normPath(target) : `${cwd}/${normPath(target)}`) : null
     if (full !== null && !`${full.toLowerCase()}/`.startsWith(`${normpath(cwd).toLowerCase()}/`)) return none
+    if ((await planBeside(cwd, text, d.read))?.phase === 'running') return none
     const level = d.level ?? 'on'
     const v = await askVerdict(gateState(parseState(text), level), d.ask ?? null)
     const where = cwd === here ? undefined
@@ -375,7 +465,7 @@ export function pushVersion(answers: unknown[]): string {
 }
 
 type Group = 'plan' | 'run'
-export type Sent = { plan?: string; run?: string; group?: Group }
+export type Sent = { plan?: string; run?: string; group?: Group; done?: boolean }
 
 export function sentOf(all: unknown, session: string): Sent {
   const v = isObj(all) ? all[session] : null
@@ -384,6 +474,7 @@ export function sentOf(all: unknown, session: string): Sent {
   if (typeof v.plan === 'string') out.plan = v.plan
   if (typeof v.run === 'string') out.run = v.run
   if (v.group === 'plan' || v.group === 'run') out.group = v.group
+  if (v.done === true) out.done = true
   return out
 }
 
@@ -415,7 +506,7 @@ export class LessonPush {
   private batch: Record<Group, Batch | null> = { plan: null, run: null }
   private checked = new Set<Group>()
   private sent: Sent | null = null
-  private repush = false
+  private repush: false | 'current' | 'all' = false
   private version: string | null = null
 
   constructor(d: PushDeps) {
@@ -433,8 +524,8 @@ export class LessonPush {
     }
   }
 
-  again(): void {
-    this.repush = true
+  again(all = false): void {
+    this.repush = all ? 'all' : 'current'
   }
 
   async prompt(cwd: () => Promise<string | null>): Promise<string | null> {
@@ -471,9 +562,16 @@ export class LessonPush {
     if (!(await this.d.active())) return null
     const sent = await this.load()
     if (!this.checked.has('plan') && !this.batch.plan) this.batch.plan = this.fetch(['plan'])
-    const group: Group = (await this.running(cwd)) ? 'run' : 'plan'
+    const now = await this.phaseNow(cwd)
+    const group: Group = now === 'done' ? sent.group ?? 'plan' : now
     let changed = false
+    if (now === 'done' ? sent.group && !sent.done : sent.done) {
+      if (now === 'done') sent.done = true
+      else { delete sent.done; this.forget(sent, 'plan') }
+      changed = true
+    }
     if (this.repush) {
+      if (this.repush === 'all') this.forget(sent, 'plan')
       this.repush = false
       this.forget(sent, group)
     } else if (sent.group && sent.group !== group) {
@@ -520,10 +618,13 @@ export class LessonPush {
     return v
   }
 
-  private async running(cwd: () => Promise<string | null>): Promise<boolean> {
+  private async phaseNow(cwd: () => Promise<string | null>): Promise<Group | 'done'> {
     const dir = await cwd().catch(() => null)
-    if (typeof dir !== 'string' || !dir) return false
-    const s = parseState(await this.d.read(statePath(dir)))
+    if (typeof dir !== 'string' || !dir) return 'plan'
+    const text = await this.d.read(statePath(dir))
+    const beside = await planBeside(dir, text, this.d.read)
+    if (beside?.phase === 'running') return 'run'
+    const s = parseState(text)
     const level: GateLevel = this.d.level ? await this.d.level().catch((): GateLevel => 'suggest') : 'suggest'
     if (this.d.gate) {
       let timer: ReturnType<typeof setTimeout> | undefined
@@ -531,7 +632,7 @@ export class LessonPush {
       await Promise.race([askVerdict(gateState(s, level), this.d.gate), half])
       if (timer) clearTimeout(timer)
     }
-    return isRunning(s, level)
+    return isRunning(s, level) ? 'run' : beside || allDone(s.plan) ? 'done' : 'plan'
   }
 }
 
@@ -592,16 +693,27 @@ function lessonPush(r: NonNullable<PushRuntime>): LessonPush {
   if (!p) {
     p = new LessonPush({
       active: async () => (await r.svc.authState()) === 'ok',
-      ask: (phase) => r.core.ask('lesson_lookup', { role: 'auto', phase }, { session: r.session, harness: 'claude-code' }),
+      ask: (phase) => r.core.ask('lesson_lookup', { role: runsIn.role, phase }, { session: r.session, harness: runsIn.harness }),
       read: r.readText,
       sleep: r.sleep,
       seen: sentStore(r.store, r.session),
       gate: askOf(r),
+      waitMs: runsIn.harness === 'claude-code' ? PHASE_WAIT_MS : 5000,
       level: async () => ((await levelNow(r.store)) === 'on' ? 'on' : 'suggest'),
     })
     pushes.set(r, p)
   }
   return p
+}
+
+export async function pushStarted(r: PushRuntime, cwd: string): Promise<string | null> {
+  try {
+    if (!r || await pushLevel(r) !== 'suggest' || methodsActive()) return null
+    const text = await lessonPush(r).prompt(async () => cwd)
+    return text && sameAsLast(lessonsSlot(r), text) ? null : text
+  } catch {
+    return null
+  }
 }
 
 export async function pushStart(r: PushRuntime): Promise<void> {
@@ -621,7 +733,7 @@ const lessonsSlot = (r: object): string => {
 
 export function roundCleared(r?: object | null): void {
   if (r) forgetSlot(lessonsSlot(r))
-  for (const s of ['round.memory', 'round.handover', 'round.task']) forgetSlot(s)
+  for (const s of ['round.memory', 'round.handover', 'round.task', 'round.gate']) forgetSlot(s)
 }
 
 async function pushLevel(r: NonNullable<PushRuntime>): Promise<Level> {
@@ -631,9 +743,9 @@ async function pushLevel(r: NonNullable<PushRuntime>): Promise<Level> {
 export function pushAgain(r: PushRuntime, agent: unknown, kind?: string): void {
   try {
     if (r && !agent) {
-      if (kind !== 'compaction') roundCleared(r)
+      if (kind !== 'compaction') { roundCleared(r); jitAgain() }
       if (sourceNoted.has(r)) sourceStart(r)
-      lessonPush(r).again(); toolboxPush(r)?.again(); runLimitsAgain(); watchAgain()
+      lessonPush(r).again(kind === 'clear'); toolboxPush(r)?.again(); runLimitsAgain(); watchAgain()
     }
   } catch {
   }
@@ -656,6 +768,7 @@ export async function pushLessons(rt: Promise<PushRuntime>, agent: unknown, cwd:
       if (told) (notify ?? queueNotice)(told)
     }
     if (text && sameAsLast(lessonsSlot(r), text)) text = null
+    if (isObj(reminders.get(r)) && await cwd().then((dir) => planned(dir, r.readText)).catch(() => false)) reminders.delete(r)
     const remind = planMode ? null : takeReminder(r)
     return [text, await toolbox, remind, takePlanNote()].filter((t): t is string => !!t)
   } catch {

@@ -139,6 +139,60 @@ export function servedPacks<T>(packs: T[]): T[] {
   return packs.filter((p) => !(isObj(p) && isCo(p.key)))
 }
 
+export async function epochKey(a: { org: string; vault: string; epoch: number; identity: string }, under: (seq: unknown) => Roster | undefined, send: Send): Promise<Uint8Array> {
+  const kw = await getObject(a.vault, keywrapObjectId(a.vault, a.epoch), undefined, send)
+  let kh: Header
+  try {
+    kh = splitObject(kw.obj).header
+  } catch {
+    return refuse('keywrap')
+  }
+  if (kh.org !== a.org || kh.vault !== a.vault || kh.kind !== 'keywrap' || kh.epoch !== a.epoch) refuse('keywrap')
+  const r = under(kw.rosterSeq)
+  if (!r) return refuse('roster_seq')
+  checkAuthor(r, kh, kw.by, kw.obj, kw.sig, kw.rosterSeq)
+  try {
+    return await openKeyWrap(kw.obj, a.identity)
+  } catch {
+    return refuse('keywrap_open')
+  }
+}
+
+type Newest = { entry: CompanyEntry; object: string; version: number }
+
+async function openNewest(a: { org: string; vault: string; identity: string; pin: number }, under: (epoch: number) => Roster, wrapUnder: (seq: unknown) => Roster | undefined, send: Send): Promise<Newest> {
+  const item = await newestBrain(a.vault, send)
+  const got = await getObject(a.vault, item.object as string, item.version as number, send)
+  let h: Header
+  try {
+    h = splitObject(got.obj).header
+  } catch {
+    return refuse('header')
+  }
+  if (h.org !== a.org) refuse('org')
+  if (h.vault !== a.vault || h.kind !== 'brain' || h.object !== item.object || h.version !== item.version) refuse('header')
+  if (h.version < a.pin) refuse('rollback')
+  const r = under(h.epoch)
+  checkAuthor(r, h, got.by, got.obj, got.sig, got.rosterSeq)
+  const ck = await epochKey({ org: a.org, vault: a.vault, epoch: h.epoch, identity: a.identity }, wrapUnder, send)
+  const entry = await openBrain(got.obj, { ck, roster: r, rosterSeq: got.rosterSeq, pinnedVersion: a.pin, by: got.by, sig: got.sig })
+  return { entry, object: h.object, version: h.version }
+}
+
+export async function priorBrain(a: { org: string; vault: string; identity: string; pinnedVersion?: number }, chain: Roster[], send: Send): Promise<Newest | { reason: string } | null> {
+  const epochOf = (r: Roster): number => r.vaults.find((v) => v.id === a.vault && v.kind === 'brain')?.epoch ?? 0
+  const current = epochOf(chain[chain.length - 1])
+  try {
+    return await openNewest({ org: a.org, vault: a.vault, identity: a.identity, pin: a.pinnedVersion ?? 0 }, (epoch) => {
+      if (epoch >= current) refuse('current')
+      return chain.filter((r) => epochOf(r) === epoch).pop() ?? refuse('epoch')
+    }, (seq) => chain.find((r) => r.seq === seq), send)
+  } catch (e) {
+    if (!(e instanceof Refused)) throw e
+    return e.message === 'no_brain' || e.message === 'current' ? null : { reason: e.message }
+  }
+}
+
 export async function serveBrain(a: ServeIn, send: Send): Promise<Served> {
   try {
     if (!isObj(a) || typeof a.org !== 'string' || typeof a.vault !== 'string' || typeof a.identity !== 'string') refuse('input')
@@ -156,37 +210,8 @@ export async function serveBrain(a: ServeIn, send: Send): Promise<Served> {
     }
     if (!readersOf(r, a.vault, 'brain').includes(me) || me === r.recovery.enc) refuse('not_reader')
 
-    const item = await newestBrain(a.vault, send)
-    const got = await getObject(a.vault, item.object as string, item.version as number, send)
-    let h: Header
-    try {
-      h = splitObject(got.obj).header
-    } catch {
-      return refuse('header')
-    }
-    if (h.org !== a.org) refuse('org')
-    if (h.vault !== a.vault || h.kind !== 'brain' || h.object !== item.object || h.version !== item.version) refuse('header')
-    if (h.version < pin) refuse('rollback')
-    if (h.epoch !== (v as { epoch: number }).epoch) refuse('epoch')
-    checkAuthor(r, h, got.by, got.obj, got.sig, got.rosterSeq)
-
-    const kw = await getObject(a.vault, keywrapObjectId(a.vault, h.epoch), undefined, send)
-    let kh: Header
-    try {
-      kh = splitObject(kw.obj).header
-    } catch {
-      return refuse('keywrap')
-    }
-    if (kh.org !== a.org || kh.vault !== a.vault || kh.kind !== 'keywrap' || kh.epoch !== h.epoch) refuse('keywrap')
-    checkAuthor(r, kh, kw.by, kw.obj, kw.sig, kw.rosterSeq)
-    let ck: Uint8Array
-    try {
-      ck = await openKeyWrap(kw.obj, a.identity)
-    } catch {
-      return refuse('keywrap_open')
-    }
-    const entry = await openBrain(got.obj, { ck, roster: r, rosterSeq: got.rosterSeq, pinnedVersion: pin, by: got.by, sig: got.sig })
-    return { ok: true, entry, version: h.version }
+    const { entry, version } = await openNewest({ org: a.org, vault: a.vault, identity: a.identity, pin }, (epoch) => epoch === v!.epoch ? r : refuse('epoch'), () => r, send)
+    return { ok: true, entry, version }
   } catch (e) {
     return { ok: false, reason: e instanceof Refused ? e.message : 'failed' }
   }

@@ -1,4 +1,4 @@
-import { bracePaths, candidatePaths, commandScript, gitGrepOperands, globMeets, isAbsPath, isMetadataOnly, literal, matchesExpandedWord, patternReadOperands, psArguments, psProgram, resolveRelPath, shellBase, shellOf, winSegment } from './shell_parse'
+import { bracePaths, candidatePaths, commandScript, credentialLike, gitGrepOperands, globMeets, isAbsPath, isMetadataOnly, knownForm, literal, matchesExpandedWord, patternReadOperands, psArguments, psProgram, resolveRelPath, screenWidely, shellBase, shellOf, wideGlob, wideSecret, winSegment } from './shell_parse'
 import type { GlobAtom, Pipeline, Script, Shell, ShellWord, Stage } from './shell_parse'
 import type { EngineInterface } from 'claude-code'
 import { vaultMask } from './vault'
@@ -41,6 +41,7 @@ function envDrive(raw: string): string | null {
 }
 
 function literalSecret(path: string): boolean {
+  if (wideSecret(path)) return true
   const parts = path.toLowerCase().split(/[\\/]+/).map(winSegment)
   const name = parts.at(-1) ?? ''
   return parts.includes('.agent_secrets') ||
@@ -49,6 +50,7 @@ function literalSecret(path: string): boolean {
 }
 
 function globSecret(pattern: string, dotGlob: boolean): boolean {
+  if (wideGlob(pattern)) return true
   const parts = pattern.split(/\/+/).map(winSegment)
   const last = parts.at(-1) ?? ''
   const canBeHidden = (p: string) => dotGlob || p.startsWith('.') || p.startsWith('[.]')
@@ -369,7 +371,7 @@ function pathSource(stage: Stage, name: string, view: View): Format | null {
   if (files.some((w) => readsSecret(w, false))) { view.maybe = files.every((w) => !readsSecret(w, false) || wildcard(w, false)); return 'raw' }
   if (isMetadataOnly(stage, name, args)) return null
   if (stage.shell === 'powershell') {
-    if (view.textOnly && /^(?:where-object|get-process|get-service)$/.test(name)) return null
+    if (view.textOnly && (/^(?:where-object|get-process|get-service)$/.test(name) || /^\$_(?:\.\w+)?$/.test(stage.words[0]!.value))) return null
     if (name === 'git' && isMetadataOnly({ ...stage, shell: 'bash' }, name, args)) {
       const config = args.some((w) => w.value === 'config')
       args = args.filter((w) => !wildcard(w, true) || (config && !w.quoted))
@@ -612,6 +614,9 @@ function failClosedNote(reason: string): string {
     detail = 'the command was too deeply nested or complex to screen statically; split it into simpler commands'
   } else if (/^piped path input to /i.test(reason)) {
     detail = 'it could not tell which files the piped input names; pass the path as an argument instead'
+  } else if (/^(?:unresolved expansion|dynamic (?:argument to|command variable))/i.test(reason)) {
+    detail = 'it could not statically verify what a variable or expression in it holds; write the path out, or set the variable once, ' +
+      'from plain text, in the same command (Join-Path, $PWD, $HOME and foreach over written-out names are followed)'
   } else {
     detail = 'it could not statically verify what this command reads or runs; use literal paths and arguments'
   }
@@ -637,13 +642,75 @@ function secretFileNote(hit: string, how: 'names' | 'matches' | 'could'): string
   )
 }
 
+function listedRead(script: Script): { reason: string; kind: Kind } | null {
+  let found: { reason: string; kind: Kind } | null = null
+  const lists = (st: Stage): Kind | undefined => {
+    if (!st.asked) return undefined
+    const b = psArguments(st.asked, ['path', 'literalpath', 'filter', 'include', 'exclude', 'depth', 'attributes'], ['force', 'recurse', 'file', 'directory', 'hidden', 'name'])
+    const names = [...b.positional, ...['path', 'literalpath', 'filter', 'include'].flatMap((k) => b.bound.get(k) ?? [])]
+    if (names.some((n) => literalSecret(n.replace(/\*/g, 'x')) || literalSecret(n.replace(/\*/g, '')) || /(?:^|[\\/])id_\*$/.test(n))) return 'secret'
+    return names.includes('\u0000') ? 'unknown' : undefined
+  }
+  const held = (text: string, vars: Map<string, Kind>) =>
+    vars.get(/^\$\{?(\w+)\}?(?:$|\[|\.(?:fullname|name|path|pspath)$)/i.exec(text)?.[1]?.toLowerCase() ?? '')
+  const walk = (s: Script, vars: Map<string, Kind>): Kind | undefined => {
+    let fed: Kind | undefined
+    for (const pipe of s.pipes) {
+      fed = undefined
+      for (const st of pipe) {
+        const words = st.shell === 'powershell' ? st.words.map((w) => w.value) : []
+        const name = psProgram(words[0] ?? '')
+        const reader = /^(?:get-content|select-string|format-hex|import-csv)$/.test(name)
+        const read = reader ? words.slice(1).map((w) => held(w, vars)).find(Boolean) ?? fed
+          : st.psChains?.flatMap((c) => /io\.file$/.test(c.receiver) ? c.steps.flatMap((x) => /^read/i.test(x.name ?? '') ? x.args ?? [] : []) : []).map((a) => held(a.raw, vars)).find(Boolean)
+        if (read) found ??= read === 'secret' ? { reason: st.source.slice(0, 160), kind: read } : { reason: 'unresolved expansion in screened reader: get-item', kind: read }
+        const loop = /^foreach$/i.test(words[0] ?? '') ? /^\s*\$(\w+)\s+in\s/i.exec(st.groups[0]?.raw ?? '')?.[1]?.toLowerCase() : undefined
+        const head = st.groups[0]?.script.pipes[0]?.[0]
+        let next = lists(st) ?? (/^(?:where|sort|select)-object$/.test(name) ? fed : words.length === 1 ? held(words[0]!, vars) : undefined)
+        for (const g of st.groups) {
+          const inner = g.kind === 'scriptblock' ? new Map(vars) : vars
+          if (g.kind === 'scriptblock' && name === 'foreach-object' && fed) inner.set('_', fed)
+          if (g.kind === 'scriptblock' && loop && head) {
+            const over = head.words.slice(2)
+            const kind = (over[0] && (held(over[0].value, vars) ?? lists({ ...head, ...(/^get-/.test(psProgram(over[0].value)) ? { asked: over.slice(1).map((w) => w.value) } : {}) }))) || head.groups.map((x) => walk(x.script, vars)).find(Boolean)
+            if (kind) inner.set(loop, kind)
+          }
+          const kind = walk(g.script, inner)
+          if ((!words.length || words[0] === '@') && g.kind !== 'scriptblock') next ??= kind
+        }
+        fed = next
+      }
+      const to = pipe[0]?.assign
+      if (to && fed) vars.set(to, fed)
+      else if (to) vars.delete(to)
+    }
+    return fed
+  }
+  walk(script, new Map())
+  return found
+}
+
 function finding(script: Script, description?: unknown, asks?: Ask[]): { reason: string; kind: Kind; maybe?: boolean } | null {
   if (script.unscreenable) return { reason: script.unscreenable, kind: 'unknown' }
   const dumps = scriptDumps(script, { inEnv: false, stacks: new Map(), textOnly: textOnly(script), ...(asks ? { asks } : {}) })
   const closed = dumps.find((d) => d.kind === 'unknown')
   if (closed) return { reason: closed.hit, kind: 'unknown' }
-  if (!dumps.length || skipEnvguard(script, description)) return null
+  if (!dumps.length) {
+    const read = listedRead(script)
+    return read && (read.kind === 'unknown' || !skipEnvguard(script, description)) ? read : null
+  }
+  if (skipEnvguard(script, description)) return null
   return { reason: dumps[0]!.hit, kind: dumps[0]!.kind, maybe: dumps[0]!.maybe }
+}
+
+function secondLook(command: string, shell: Shell, found: { kind: Kind; maybe?: boolean }, until: number): Script | null {
+  if (found.kind !== 'unknown' && !found.maybe) return null
+  const text = knownForm(command, shell)
+  if (text === null || /\b(?:[ef]?grep|rg|ag|ack|tar|diff)\b[^;|&\n]*\s['"]?\.\/?['"]?(?=[\s;|&)]|$)/.test(text) || text.split(/[\s'"`;,|&(){}<>=]+/).some((w) => /[\\/.~]/.test(w) && !/^\$[\w:.]+$/.test(w) && credentialLike(w))) return null
+  return screenWidely(() => {
+    const script = commandScript(text, shell, until)
+    return finding({ ...script, comments: [] }) ? null : script
+  })
 }
 
 export function envDumpOf(script: Script, description?: unknown): string | null {
@@ -684,6 +751,11 @@ export function envguardDeny(e: Obj | null | undefined, script?: Script | null, 
     const found = parsed ? finding(parsed, e.description) : null
     if (Date.now() >= by) return tooComplexNote()
     if (!found) return null
+    const again = secondLook(shellCommandText(e), e.tool === 'PowerShell' ? 'powershell' : 'bash', found, by)
+    if (again) {
+      if (script) { delete script.unscreenable; Object.assign(script, again) }
+      return null
+    }
     if (found.kind === 'unknown') return failClosedNote(found.reason)
     if (found.kind === 'secret') return secretFileNote(found.reason, found.maybe ? 'could' : 'names')
     return ENVGUARD_NOTE.split('{command}').join(vaultMask(found.reason))

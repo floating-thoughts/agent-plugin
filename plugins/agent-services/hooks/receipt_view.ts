@@ -116,10 +116,12 @@ export async function receiptCommand($: EngineInterface, args: string[]): Promis
       try {
         const dir = await dataDir($)
         const dirs = await engineDirs($)
-        if (!dataDirAllowed(dir, dirs.configDir)) throw Error('outside plugin data')
+        const root = dirs.home.replace(/\\/g, '/') + '/.agent-services'
+        const own = dir.startsWith(root + '/') && /^[a-z-]+$/.test(dir.slice(root.length + 1))
+        if (!own && !dataDirAllowed(dir, dirs.configDir)) throw Error('outside plugin data')
         const path = dir + '/receipt/index.html'
         await $.fs.write(path, page(s, rows, note))
-        const location = dir === dirs.home + '/.agent-services' ? '~/.agent-services' : 'Plugin data folder'
+        const location = dir.startsWith(root) ? '~/.agent-services' + dir.slice(root.length) : 'Plugin data folder'
         lines.push('', 'Local page', location + '/receipt/index.html')
       } catch { lines.push('', 'The local page could not be saved.') }
     }

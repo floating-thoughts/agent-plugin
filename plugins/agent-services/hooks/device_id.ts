@@ -18,7 +18,7 @@ function validId(v: unknown): v is string {
 }
 
 export function deviceFileOf(d: DurableDir): DeviceFile {
-  const path = `${d.dir.replace(/[\\/]+$/, '')}/services/device.json`
+  const path = `${d.dir.replace(/[\\/]+$/, '').replace(/([\\/]\.agent-services)[\\/][^\\/]+$/, '$1')}/services/device.json`
   return {
     read: async () => {
       try {

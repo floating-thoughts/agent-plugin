@@ -6,7 +6,7 @@ import type { Outbox } from './outbox'
 import { redact } from './redact'
 import { updateCommand } from './status'
 import { applyUpdate, AUTO_UPDATE_KEY, autoSwitchOn, probeProcess, takeUpdateNote, updatesLine } from './update'
-import { engineStore, safeSet, signoutLog } from './store'
+import { engineStore, safeDelete, safeGet, safeSet, signoutLog } from './store'
 import { overrideCommand, overrideStatusLine } from './override'
 import type { KV } from './store'
 import { gateNotice, LOCKED_LINE, NOTICE_TEXT, PAUSED_LINE, PLAN_NOTICE, SERVED_CHANNELS, SERVED_ROLES } from './svc'
@@ -18,7 +18,7 @@ import { localDay } from './counters'
 import { companyCommand, memberView, NOT_ADMIN_TEXT } from './boss'
 import { membersCommand } from './members'
 import { hasTrust, type TrustFile, unbalancedTrust, withoutTrust, withTrust } from './trust'
-import { approvedStored, approveMethods, importLine, lastChangeDiff, LEVEL_KEY, type Level, levelOf, methodsAutoOn, methodsDiff,
+import { approvedStored, approveMethods, importLine, lastChangeDiff, wentBack, LEVEL_KEY, type Level, levelOf, methodsAutoOn, methodsDiff,
   methodsNoted, methodsNotes, pendingUnseen, previewMethods, readLevel, revertMethods, seenDiff, setMethodsAuto,
   settlePending, syncMethodsNow } from './methods'
 import { AUTONOMY_LINE } from './autonomy'
@@ -87,6 +87,7 @@ export const ASK_HEADER = 'Sign-in'
 export const EMAIL_QUESTION = "What's the email address of your agent-services account? We'll email a sign-in code to it."
 export const EMAIL_CANCEL = ['Cancel sign-in', 'Not now']
 export const CODE_OPTIONS = ['Enter the code', 'Enter it later']
+const LOGIN_MISS = 'login_miss'
 export const STATUS_HELLO_MS = 4000
 export const OUTBOX_SHOW = 10
 export const OUTBOX_LINE_CHARS = 300
@@ -348,12 +349,14 @@ export function dailySummary(body: Record<string, unknown>): string {
     (n, k) => n + sum(models, (r) => r[k]),
     0,
   )
+  const cost = `about ${usd(sum(models, (r) => r.api_usd))} at API prices`
+  const gpt = models.some((r) => /^gpt-/.test(String(r.model)))
   return (
     `in plain words, on ${String(body.day ?? '?')} this machine had ` +
     `${count(sum(rows('sessions'), (r) => r.count), 'session', 'sessions')}, ` +
     `${count(sum(rows('by_task'), (r) => r.count), 'subagent run', 'subagent runs')} and ` +
     `${count(countsOf({ route: [], index: [], compact: rows('compact') } as any).compact_start ?? 0, 'compaction', 'compactions')}, using ${count(tokens, 'token', 'tokens')} in total ` +
-    `(about ${usd(sum(models, (r) => r.api_usd))} at API prices). Only these numbers are sent: no prompts, file ` +
+    `(${!gpt ? cost : `${models.some((r) => r.api_usd > 0) ? `${cost} without the OpenAI models; ` : ''}the service works out the cost of OpenAI models, it is not sent`}). Only these numbers are sent: no prompts, file ` +
     'contents or file paths. The exact data, for anyone who wants to check:'
   )
 }
@@ -673,7 +676,7 @@ export class Command {
     return savingsOpen(await recordState(this.d.store)) ? ['savings'] : []
   }
 
-  private async offerAuto(kind: 'update' | 'methods'): Promise<string | null> {
+  async offerAuto(kind: 'update' | 'methods'): Promise<string | null> {
     try {
       if (!this.canAsk()) return null
       const declinedKey = kind === 'update' ? AUTO_UPDATE_DECLINED_KEY : METHODS_AUTO_DECLINED_KEY
@@ -1052,6 +1055,10 @@ export class Command {
         return `The served working methods changed from ${seen.from} to ${seen.to} ("- " ${seen.from}, "+ " ` +
           `${seen.to}):\n\n${seen.text}\n\nThe new version already applies; nothing needs to be accepted.`
       }
+      if (d === null && await wentBack()) {
+        return 'Nothing is waiting for review: you went back to an earlier text ("methods revert"), and it stays in use ' +
+          `although the service serves a newer one. The next change of the served text is ${await methodsAutoOn(this.d.store) ? 'taken automatically' : 'shown for review'} again.`
+      }
       const last = d === null ? await lastChangeDiff(lineDiff) : null
       if (last !== null) {
         return `Nothing is waiting for review. The last change of the approved working methods ("- " before, "+ " ` +
@@ -1314,7 +1321,7 @@ export class Command {
       r = await this.d.svc.loginStart(email)
     }
     if (!r.ok) {
-      return `No code was mailed: ${errorText(r.error)}`
+      return `No code was mailed: ${await this.loginRefused(email, r.error)}`
     }
     const tb = isObj(r.body) ? r.body : {}
     let termsLine = ''
@@ -1357,7 +1364,8 @@ export class Command {
   private async codeDialog(email: string): Promise<{ typed: string | null; pick: string | null }> {
     let pick: string | null = null
     try {
-      pick = this.d.ask ? String(await this.d.ask(`Enter the sign-in code mailed to ${email}?`,
+      pick = this.d.ask ? String(await this.d.ask(`Enter the sign-in code mailed to ${email} (check it first: on a computer ` +
+        'new to this account, one wrong code closes sign-in for 24 hours)?',
         { options: CODE_OPTIONS, header: ASK_HEADER })).trim() : null
     } catch {
       pick = null
@@ -1401,11 +1409,30 @@ export class Command {
     return slow ? Promise.race([done, slow]) : done
   }
 
+  private async loginRefused(email: string, error: string | null): Promise<string> {
+    const now = this.d.now()
+    const until = (at: number): string => new Date(at + 24 * 3_600_000).toString().slice(0, 21)
+    if (error === 'bad_code') {
+      await safeSet(this.d.store, LOGIN_MISS, { email, at: now })
+      return `${errorText(error)} If this computer is new to the account, that was its one try: sign-in here is closed until ` +
+        `${until(now)}, and a new code does not open it earlier.`
+    }
+    if (error !== 'rate_limited') return errorText(error)
+    const miss = await safeGet(this.d.store, LOGIN_MISS)
+    if (isObj(miss) && miss.email === email && now < miss.at + 24 * 3_600_000) {
+      return `sign-in is closed here until ${until(miss.at)}, because a wrong code was entered. A new code does not open it ` +
+        'earlier. Try again after that time, or ask your agent-services contact to open it.'
+    }
+    return 'the service takes no sign-in from here right now, after too many requests or wrong codes. Try again in a few ' +
+      'minutes; after wrong codes it stays closed for up to 24 hours.'
+  }
+
   private async complete(email: string, code: string, head: string, ask = true): Promise<string> {
     const r = await this.d.svc.loginFinish(email, code)
-    if (!r.ok) return head + `Sign-in failed: ${errorText(r.error)}`
+    if (!r.ok) return head + `Sign-in failed: ${await this.loginRefused(email, r.error)}`
     clearRules()
     await this.safe(() => this.clearRemoved(), undefined)
+    await safeDelete(this.d.store, LOGIN_MISS)
     const st = await this.d.svc.status()
     const lines = [head + `Signed in (account ${st.account_id ?? '?'}, plan ${st.plan ?? 'unknown'}). agent-services is on.`]
     const au = await this.safe(() => this.d.autoUpdate?.() ?? Promise.resolve(null), null)
@@ -1875,6 +1902,8 @@ async function servedCommand($: EngineInterface): Promise<Command> {
   if (!servedCmd) servedCmd = new Command(engineDeps($, await servedOptions()))
   return servedCmd
 }
+
+
 
 export function setupArgs(c: string, e: { models?: unknown; efforts?: unknown; top_model?: unknown; top_effort?: unknown;
   pick_model?: unknown; pick_effort?: unknown }): string {

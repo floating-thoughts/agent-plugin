@@ -13,7 +13,7 @@ import { unlockGate, unlockPrompt } from './test_unlock'
 import { globsOverlap, ownershipCheck } from './ownership'
 import { toolInput } from './tools'
 import { servedText } from './workflow_table'
-import { captureTurnEnd, mainTurnFinished, releaseHold } from './task_wire'
+import { captureTurnEnd, mainTurnFinished, releaseHold, stepsOf, stepsStartable } from './task_wire'
 import { stallTurnEnd } from './stall'
 import { oneLine } from './placeholders'
 import { jitDeliveryTaken, jitTaskState } from './just_in_time'
@@ -24,8 +24,9 @@ import { watchEnsureTick } from './watch'
 import { NOTE_LABEL } from './review'
 import { readPlan } from './plan_file'
 import { globMatch } from './glob'
-import { nudgeCompacted, nudgeJudgeFacts, nudgeLoad, nudgeNotes, nudgePrompt, nudgeSave, nudgeTurnEnd } from './checkpoint_nudge'
+import { nudgeCompacted, nudgeJudgeFacts, nudgeLoad, nudgeNotes, nudgeDeclined, nudgePrompt, nudgeSave, nudgeTurnEnd } from './checkpoint_nudge'
 import { judgeTurn, judgeTurnStart } from './checkpoint_judge'
+import { cacheCompacted } from './cache_break'
 import { recallStart } from './recall'
 
 type Obj = Record<string, any>
@@ -97,6 +98,7 @@ export function pendingCount(text: string | null): number {
 }
 
 export const TODO_STATUSES: readonly string[] = ['todo', 'pending', 'ready', 'open', '']
+const WAITS_FOR_USER = /\b(?:wait(?:s|ing) (?:for|on)|needs) (?:the )?user\b(?! input)/i
 
 export function readySteps(text: string | null): string[] {
   if (!text) return []
@@ -111,7 +113,7 @@ export function readySteps(text: string | null): string[] {
   const status = (s: Obj) => (typeof s.status === 'string' ? s.status.trim().toLowerCase() : '')
   const done = new Set(steps.filter((s) => stepDone(s)).map((s) => String(s.id)))
   return steps
-    .filter((s) => TODO_STATUSES.includes(status(s)))
+    .filter((s) => TODO_STATUSES.includes(status(s)) && !WAITS_FOR_USER.test(`${s.text ?? s.title ?? ''}`))
     .filter((s) => {
       const deps = Array.isArray(s.deps) ? s.deps : Array.isArray(s.depends_on) ? s.depends_on : []
       return deps.every((d: unknown) => done.has(String(d)))
@@ -265,13 +267,13 @@ async function turnEnd($: EngineInterface, e: Obj): Promise<void> {
   if (e.reason === 'answer') await nudgeTurn($)
   await refreshPending($)
   const stepsText = (await readPlan($, [STEPS_FILE]))?.text ?? null
-  const ready = readyTogether(stepsText).steps
-  const key = ready.join('\n')
+  const steps = stepsOf(stepsText)
+  const key = steps.ready.join('\n')
   const changed = key !== lastReady
   lastReady = key
-  setTurnFacts(changed ? ready.length : 0, await notesOn($))
+  setTurnFacts(changed ? await stepsStartable($, steps.ready) : 0, await notesOn($))
   await planDone($, stepsText)
-  await captureTurnEnd($, { ...stepCounts(stepsText), ready }, jitDeliveryTaken())
+  await captureTurnEnd($, steps, jitDeliveryTaken(), e.reason === 'answer')
   watchEnsureTick($)
 }
 
@@ -301,6 +303,7 @@ export async function flowSessionStart($: EngineInterface, e: Obj, next: (e: Obj
   if (!isObj(e) || e.agent_id) return done
   if (e.source === 'compact' || e.source === 'clear') {
     checkpointCompacted(e.source === 'clear')
+    cacheCompacted()
     nudgeCompacted(Date.now())
     await nudgeSave($)
   }
@@ -331,6 +334,7 @@ export async function flowPrompt($: EngineInterface, e: Obj, rt?: Ready): Promis
     await planDone($)
     if (PERSON_ORIGINS.includes(e.origin?.kind)) {
       nudgePrompt()
+      nudgeDeclined(e.text)
       void nudgeSave($)
       notePersonPrompt(e.text)
       checkpointPersonPrompt()
@@ -379,7 +383,7 @@ export async function flowAfter($: EngineInterface, e: Obj, rt?: Ready): Promise
     const input = toolInput(e)
     const fg = !e.agentId && LONG_TOOLS.includes(e.tool) && input.run_in_background !== true
     const ms = start === undefined ? 0 : Date.now() - start
-    if (fg) countForeground(ms)
+    if (fg && !e.asked) countForeground(ms)
     const file = input.file_path
     if (EDIT_TOOLS.includes(e.tool) && typeof file === 'string' && slash(file).endsWith(PENDING_FILE)) await refreshPending($)
   } catch {}

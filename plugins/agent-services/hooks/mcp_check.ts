@@ -26,11 +26,12 @@ export type EngineState = { connected: boolean; reason?: string; message?: strin
 export type McpProbe = { engine?: EngineState; helper?: RunProbe; headers?: Record<string, string>; http?: HttpProbe; found?: boolean; stdio?: RunProbe }
 export type McpVerdict = { name: string; scope: string; type: string; ok: boolean; stage: string; cause: string; fix: string; skipped?: boolean }
 export type McpIo = {
-  run: (argv: string[], init: { timeoutMs: number; stdin?: string; env?: Record<string, string> }) => Promise<RunProbe>
+  run: (argv: string[], init: { timeoutMs: number; stdin?: string; env?: Record<string, string>; cwd?: string }) => Promise<RunProbe>
   fetch: (url: string, init: { method: string; headers: Record<string, string>; body?: string; timeoutMs: number }) => Promise<HttpProbe>
   exists: (path: string) => Promise<boolean>
   engine: (name: string) => Promise<EngineState>
   windows: boolean
+  root?: string
 }
 
 const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v)
@@ -70,6 +71,11 @@ export function configuredServers(globalConfig: unknown, cwd: string | null, mcp
   for (const j of mcpJsons) if (isObj(j)) all.push(...serversOf(j.mcpServers, 'project'))
   const seen = new Set<string>()
   return all.filter((s) => (seen.has(s.name) ? false : (seen.add(s.name), true)))
+}
+
+function errorLine(t: unknown): string {
+  const named = String(t ?? '').split(/\r?\n/).find((l) => /^\s*(?:[\w.]*(?:Error|Exception)(?: \[\w+\])?|error|fatal): \S/.test(l))
+  return firstLine(named ?? t)
 }
 
 export function knownCause(text: unknown, google = false): { cause: string; fix: string } | null {
@@ -157,9 +163,10 @@ function classifyProbe(s: McpServer, p: McpProbe, google: boolean,
       return fail('start', k ? k.cause : `it could not start (${firstLine(r.error)})`, k ? k.fix : 'run the command by hand to see the error')
     }
     if (/"jsonrpc"/.test(r.stdout ?? '')) return ok()
-    const why = firstLine(r.stderr) || firstLine(r.stdout)
+    const why = errorLine(r.stderr) || errorLine(r.stdout)
+    const lost = /cannot find (?:module|package)|no module named/i.test(why)
     return fail('start', `it exited with code ${r.exitCode ?? '?'} before answering${why ? `: ${why}` : ''}`,
-      knownCause(why)?.fix ?? 'run the command by hand to see the error')
+      lost ? 'correct the path in the args of the server, or install the missing package' : knownCause(why)?.fix ?? 'run the command by hand to see the error')
   }
   if (s.type !== 'http' && s.type !== 'sse') return fail('config', `transport "${s.type}" is not checked`, 'check it with /mcp')
   if (!s.url) return fail('config', 'no url is configured', 'add "url" to the server entry')
@@ -328,18 +335,22 @@ export function noteText(verdicts: McpVerdict[], secrets: readonly string[] = []
 const INIT_BODY = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
   protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'agent-services-mcp-check', version: '1' } } })
 
+function programOf(whereOut: string): string | undefined {
+  return String(whereOut ?? '').split(/\r?\n/).map((l) => l.trim()).find((l) => /\.(exe|com|cmd|bat)$/i.test(l))
+}
+
 export function launchArgv(command: string, args: readonly string[], whereOut: string, windows: boolean): string[] {
   const direct = [command, ...args]
   if (!windows) return direct
   if (/[\\/]/.test(command)) {
     if (!/\.(cmd|bat)$/i.test(command)) return direct
   } else {
-    const hit = String(whereOut ?? '').split(/\r?\n/).map((l) => l.trim()).find((l) => /\.(exe|com|cmd|bat)$/i.test(l))
+    const hit = programOf(whereOut)
     if (!hit || !/\.(cmd|bat)$/i.test(hit)) return direct
   }
   const call = /\s/.test(command)
   const esc = (a: string) => (/[\s"]/.test(a) ? a : a.replace(/[&|<>^()%!]/g, (c) => (call ? '^^^' : '^') + c))
-  return ['cmd.exe', '/d', '/s', '/c', ...(call ? ['call', command] : [command]), ...args.map(esc)]
+  return ['cmd.exe', '/d', '/s', '/c', ...(call ? ['call', command] : [esc(command)]), ...args.map(esc)]
 }
 
 export async function probeServer(io: McpIo, s: McpServer, engine: EngineState = null): Promise<McpProbe> {
@@ -350,12 +361,14 @@ export async function probeServer(io: McpIo, s: McpServer, engine: EngineState =
       let whereOut = ''
       if (/[\\/]/.test(s.command)) p.found = await io.exists(s.command)
       else {
-        const w = await io.run(io.windows ? ['where.exe', s.command] : ['/bin/sh', '-c', 'command -v "$1"', 'sh', s.command], { timeoutMs: MCP_TIMEOUTS.stdio })
+        const w = await io.run(io.windows ? ['where.exe', s.command] : ['/bin/sh', '-c', 'command -v "$1"', 'sh', s.command],
+          { timeoutMs: MCP_TIMEOUTS.stdio, ...(io.root ? { cwd: io.root } : {}) })
         p.found = w.exitCode === 0
         whereOut = String(w.stdout ?? '')
       }
       if (p.found) {
-        p.stdio = await io.run(launchArgv(s.command, s.args ?? [], whereOut, io.windows),
+        const at = io.windows ? programOf(whereOut) : undefined
+        p.stdio = await io.run(launchArgv(at ?? s.command, s.args ?? [], whereOut, io.windows),
           { timeoutMs: MCP_TIMEOUTS.stdio, stdin: INIT_BODY + '\n', env: s.env ?? {} })
       }
       return p
@@ -437,15 +450,24 @@ async function capped<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
 
 export async function engineIo($: EngineInterface): Promise<McpIo> {
   let os = ''
+  let system = ''
+  let root: string | undefined
   try {
+    root = $.plugin.root
     os = String((await $.env.get('OS')) ?? '')
+    system = String((await $.env.get('SystemRoot')) ?? '')
   } catch {}
+  const windows = os === 'Windows_NT'
   return {
-    windows: os === 'Windows_NT',
+    windows,
+    root,
     run: async (argv, init) => {
+      const env = { ...(windows ? { NoDefaultCurrentDirectoryInExePath: '1' } : {}), ...init.env }
       const t0 = Date.now()
       try {
-        const r = await $.process.run(argv, { timeoutMs: init.timeoutMs, ...(init.stdin !== undefined ? { stdin: init.stdin } : {}), ...(init.env ? { env: init.env } : {}) })
+        const own = windows && system && /^(?:cmd|where)\.exe$/.test(argv[0]!)
+        const r = await $.process.run(own ? [`${system}\\System32\\${argv[0]}`, ...argv.slice(1)] : argv, { timeoutMs: init.timeoutMs, ...(init.stdin !== undefined ? { stdin: init.stdin } : {}),
+          ...(Object.keys(env).length ? { env } : {}), ...(init.cwd ? { cwd: init.cwd } : {}) })
         return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr }
       } catch (err) {
         const msg = String((err as Error)?.message ?? err)

@@ -39,6 +39,8 @@ const head = (text: unknown): string => {
   return typeof text === 'string' && max !== undefined ? text.slice(0, max) : ''
 }
 
+export const encrypted = (text: string): boolean => /^gAAAA/m.test(text)
+
 export function isWriterType(subagentType: unknown): boolean {
   return !(typeof subagentType === 'string' && READ_ONLY_TYPES.includes(subagentType))
 }
@@ -46,12 +48,13 @@ export function isWriterType(subagentType: unknown): boolean {
 export function missingParts(text: unknown, writer = true): BriefPart[] {
   if (scanMax() === undefined) return []
   const t = head(text)
+  if (encrypted(t)) return []
   const needed: readonly BriefPart[] = writer ? BRIEF_PARTS : ['goal', 'handback']
   return needed.filter((p) => !PART_RX[p].some((r) => r.test(t)))
 }
 
 export function editTaskWord(description: unknown): boolean {
-  return typeof description === 'string' && /^\s*(implement|debug|tests|refactor|merge)(?![\w-])/i.test(description)
+  return typeof description === 'string' && /^\s*(implement|debug|tests|refactor|merge)(?![a-z0-9-])/i.test(description)
 }
 
 export function missingText(missing: readonly BriefPart[]): string {

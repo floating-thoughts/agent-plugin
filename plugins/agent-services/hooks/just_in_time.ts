@@ -1,5 +1,7 @@
 import { normPath } from './paths'
-import { ownPlanRecorded, parseState, PUSH_LABEL, pushText, STATE_FILE, statePath } from './phase'
+import { runsIn } from './core'
+import { allDone, holdsPlan, ownPlanRecorded, parseState, PLAN_FILES, planKind, PUSH_LABEL, pushStarted, pushText, stepMark, statePath } from './phase'
+import type { PlanKind } from './phase'
 import { methodsLevel } from './methods_level'
 
 type Obj = Record<string, any>
@@ -16,9 +18,13 @@ export const JIT_PHASE: Record<string, string> = { resume: 'plan', module_start:
 export const JIT_WHY: Record<string, string> = {
   resume: 'this session resumed',
   module_start: 'a new module is starting',
-  ui: 'a UI file is being edited',
+  ui: 'this work has a user interface',
 }
 export const UI_FILE_RX = /\.(html?|css|scss|sass|less|jsx|tsx|vue|svelte)$/i
+export const UI_ASK_RX: readonly RegExp[] = [
+  /\b(?:build|make|create|design|redesign|add|write|develop|need|want)\b|[\u505a\u5efa\u5199\u52a0]|\u8bbe\u8ba1|\u5f00\u53d1/i,
+  /\b(?:web ?(?:page|site|app)s?|landing page|front-?end|user interface|UI|dashboard|HTML)\b|\u7f51\u9875|\u7f51\u7ad9|\u754c\u9762|\u524d\u7aef/i,
+]
 export const JIT_SESSIONS_KEY = 'jit_sessions'
 export const JIT_SESSIONS = 30
 export const JIT_WAIT_MS = 1000
@@ -36,16 +42,16 @@ let deliveryMoment = false
 
 const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v)
 
-export function readingOf(text: string | null): Reading {
-  const s = parseState(text)
-  return { running: s.exists && s.phase === 'running', steps: s.plan.length, done: s.plan.filter((l) => /^\[[xX]\]/.test(l)).length }
+export function readingOf(text: string | null, kind: PlanKind = 'state'): Reading {
+  const s = parseState(text, kind)
+  return { running: s.exists && s.phase === 'running', steps: s.plan.length, done: s.plan.filter((l) => stepMark(l) === 'done').length }
 }
 
 export function stateEvents(prev: Reading | undefined, cur: Reading): string[] {
   if (!prev) return []
   const out: string[] = []
   if (cur.running && (!prev.running || cur.steps > prev.steps)) out.push('module_start')
-  const finished = (r: Reading) => r.running && r.steps > 0 && r.done === r.steps
+  const finished = (r: Reading) => r.steps > 0 && r.done === r.steps
   if (finished(cur) && !finished(prev)) out.push('delivery')
   return out
 }
@@ -74,7 +80,7 @@ function ask(r: NonNullable<Awaited<Rt>>, event: string): Promise<void> {
       let note: string | null = null
       try {
         if (await active(r)) {
-          note = jitNote(event, await r.core.ask('lesson_lookup', { role: 'auto', phase: JIT_PHASE[event], event }, { session: r.session, harness: 'claude-code' }))
+          note = jitNote(event, await r.core.ask('lesson_lookup', { role: runsIn.role, phase: JIT_PHASE[event], event }, { session: r.session, harness: runsIn.harness }))
         }
       } catch {
         note = null
@@ -101,11 +107,19 @@ async function take(waitFor: Promise<void>[]): Promise<string[]> {
   return out
 }
 
-function noteReading(r: NonNullable<Awaited<Rt>>, path: string, text: string | null): Promise<void>[] {
-  const cur = readingOf(text)
-  const events = stateEvents(readings.get(path.toLowerCase()), cur)
+export function jitAgain(): void {
+  given = new Set()
+}
+
+function noteReading(r: NonNullable<Awaited<Rt>>, path: string, text: string | null, opening = false): Promise<void>[] {
+  const kind = planKind(path) ?? 'state'
+  const cur = readingOf(text, kind)
+  const prev = readings.get(path.toLowerCase())
+  const events = opening && !prev && cur.running && cur.done < cur.steps ? ['module_start'] : stateEvents(prev, cur)
   readings.set(path.toLowerCase(), cur)
   if (events.includes('delivery')) deliveryMoment = true
+  const plan = parseState(text, kind).plan
+  if (!allDone(plan) && plan.some((l) => /\.(?:html?|css|scss|sass|less|jsx|tsx|vue|svelte)\b/i.test(l)) && !asked.has('ui')) events.push('ui')
   return events.filter((e) => e in JIT_PHASE).map((e) => ask(r, e))
 }
 
@@ -160,7 +174,16 @@ export async function jitPrompt(e: Obj, rt: Rt, cwd: () => Promise<string | null
     folder = typeof dir === 'string' && dir ? dir : null
     ownPlan = null
     const path = typeof dir === 'string' && dir ? statePath(dir) : null
-    const waits = path ? noteReading(r, path, await r.readText(path)) : []
+    const state = path ? await r.readText(path) : null
+    const waits = path ? noteReading(r, path, state, true) : []
+    for (const name of path && !holdsPlan(state) ? PLAN_FILES : []) {
+      const beside = `${path!.slice(0, path!.lastIndexOf('/'))}/${name}`
+      const text = await r.readText(beside)
+      if (text !== null) waits.push(...noteReading(r, beside, text, true))
+    }
+    if (typeof e.text === 'string' && !e.text.startsWith('<') && (e.origin?.kind ?? 'composer') === 'composer' && UI_ASK_RX.every((rx) => rx.test(e.text)) && !asked.has('ui')) {
+      waits.push(ask(r, 'ui'))
+    }
     const due = await take([...waits, ...[...asked].filter(([ev]) => !notes.has(ev)).map(([, p]) => p)])
     return due.length ? { ...e, context: [...(Array.isArray(e.context) ? e.context : []), ...due] } : e
   } catch {
@@ -172,7 +195,10 @@ const target = (e: Obj): string | null => {
   const p = e.file_path ?? e.notebook_path ?? e.path
   return typeof p === 'string' && p ? normPath(p) : null
 }
-const isState = (p: string): boolean => p.toLowerCase().endsWith(`/${STATE_FILE}`) || p.toLowerCase() === STATE_FILE
+const isPlanDoc = (p: string): boolean => {
+  const kind = planKind(p)
+  return kind === 'state' || kind !== null && folder !== null && PLAN_FILES.some((f) => p.toLowerCase() === statePath(folder!).replace(/[^/]*$/, f).toLowerCase())
+}
 
 export async function jitToolStart(e: Obj, rt: Rt): Promise<{ path: string | null; waits: Promise<void>[] } | null> {
   if (e.agentId || !['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(e.tool)) return null
@@ -182,8 +208,9 @@ export async function jitToolStart(e: Obj, rt: Rt): Promise<{ path: string | nul
     if (!p || !r) return null
     const waits: Promise<void>[] = []
     if (UI_FILE_RX.test(p) && !asked.has('ui')) waits.push(ask(r, 'ui'))
-    if (!isState(p)) return { path: null, waits: [...waits, ...(await ownPlanStart(r, p))] }
-    if (!readings.has(p.toLowerCase())) readings.set(p.toLowerCase(), readingOf(await r.readText(p)))
+    if (planKind(p) !== 'state') waits.push(...(await ownPlanStart(r, p)))
+    if (!isPlanDoc(p) || planKind(p) !== 'state' && holdsPlan(await r.readText(statePath(folder!)))) return { path: null, waits }
+    if (!readings.has(p.toLowerCase())) readings.set(p.toLowerCase(), readingOf(await r.readText(p), planKind(p)!))
     return { path: p, waits }
   } catch {
     return null
@@ -194,16 +221,21 @@ export async function jitToolEnd(e: Obj, ran: Obj, started: { path: string | nul
   if (e.agentId || !ran || ran.deny !== undefined) return ran
   try {
     const waits = started ? [...started.waits] : []
+    let run: Promise<string | null> = Promise.resolve(null)
     if (started?.path) {
       const r = await rt
+      const seen = readings.get(started.path.toLowerCase())
       if (r) waits.push(...noteReading(r, started.path, await r.readText(started.path)))
+      const now = readings.get(started.path.toLowerCase())
+      if (r && now && stateEvents(seen, now).includes('module_start')) run = pushStarted(r as any, started.path.slice(0, started.path.lastIndexOf('/')))
     }
     if (e.tool === 'ExitPlanMode' && ran.isError !== true) {
       const r = await rt
       if (r) waits.push(ask(r, 'module_start'))
     }
     if (!waits.length && ![...notes].some(([ev, n]) => n && !given.has(ev))) return ran
-    const due = await take(waits)
+    const [notesDue, items] = await Promise.all([take(waits), run])
+    const due = items ? [...notesDue, items] : notesDue
     return due.length ? { ...ran, context: [...(Array.isArray(ran.context) ? ran.context : []), ...due] } : ran
   } catch {
     return ran

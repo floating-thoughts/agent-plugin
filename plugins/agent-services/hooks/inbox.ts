@@ -1,5 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import { ago, jobOpen, jobsLive, jobText, jobUnread, listJobs, statusWord, type Job } from './jobs'
+import { reportSettled } from './failure_report'
 import { onceKey } from './quiet'
 import { reachPerson } from './reach'
 import { NOTE_PREFIX } from './review'
@@ -246,7 +247,7 @@ export function inboxOf(input: InboxInput): Inbox {
       const key = `job:${j.id}:${j.status}`
       if (j.status === 'waiting') add('decide', num(j.updated_at) ?? j.last_activity_at ?? 0, [jobLine(j, now)], key, true)
       else if (j.status === 'stalled') add('trouble', num(j.updated_at) ?? j.last_activity_at ?? 0, [jobLine(j, now)], key, true)
-      else if (j.status === 'failed' && fresh(j)) add('trouble', endOf(j), [jobLine(j, now)], key)
+      else if (j.status === 'failed' && fresh(j) && !reportSettled(j.id)) add('trouble', endOf(j), [jobLine(j, now)], key)
       else if (j.status === 'done_unverified' && fresh(j)) add('confirm', endOf(j), [jobLine(j, now)], key)
       else if (j.status === 'done_verified' && fresh(j)) add('finished', endOf(j), [jobLine(j, now)], key)
     }

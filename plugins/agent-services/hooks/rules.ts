@@ -12,7 +12,7 @@ type RulesSvc = {
 }
 
 export const RULES_ROUTE = '/served/rules'
-export const RULES_OFF_LINE = 'Command guarding and secret masking are off: agent-services is signed out.'
+export const RULES_OFF_LINE = 'The secret dump guard stays on; the command rules and secret masking are off: agent-services is signed out.'
 export const RULES_PENDING_LINE = 'Secret masking is not ready yet: the rule tables have not arrived.'
 export const RELIABILITY_TABLES = ['reliability_a', 'reliability_b'] as const
 export const RELIABILITY_KEY = 'rules_reliability'

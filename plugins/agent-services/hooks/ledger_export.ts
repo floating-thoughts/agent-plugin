@@ -208,7 +208,7 @@ export function verifyBundle(b: Bundle, opts: VerifyOptions = {}): Verdict {
   for (const r of good) if (r.at < b.from || r.at > b.to) gaps.push(`receipt ${r.n}: time ${r.at} is outside the period ${b.from}-${b.to}`)
   const seen = opts.lastReceipt
   if (seen && receiptShape(seen) && seen.org === b.org && seen.at >= b.from && seen.at <= b.to && seen.n > maxN) {
-    gaps.push(`receipts ${maxN + 1}-${seen.n}: this computer saw receipt ${seen.n} (time ${seen.at}) inside the period, but the bundle stops at ${maxN || 'none'}; the tail was withheld or trimmed`)
+    gaps.push(`receipts ${maxN + 1}-${seen.n}: this computer saw receipt ${seen.n} (time ${seen.at}) inside the period, but the bundle stops at ${maxN || 'none'}. That is normal when work went on after this export: export the period again to include it. If the new export stops there too, the tail was withheld or trimmed`)
   }
   for (const list of Object.values(entries)) {
     for (const e of Array.isArray(list) ? list : []) {
@@ -219,7 +219,7 @@ export function verifyBundle(b: Bundle, opts: VerifyOptions = {}): Verdict {
     }
   }
   if (good.length) notes.push(`anchored up to server time ${lastAt} (receipt ${maxN}); the period ends at ${b.to}`)
-  else notes.push(`no receipt in the period ${b.from}-${b.to}`)
+  else notes.push(`${NO_RECEIPT} ${b.from}-${b.to}`)
   const rosterAt: { seq: number; at: number }[] = []
   for (const r of chain) {
     try {
@@ -345,7 +345,10 @@ export function verifyBundle(b: Bundle, opts: VerifyOptions = {}): Verdict {
   return { ok, devices, reasons: global, notes, gaps: [...new Set(gaps)] }
 }
 
-export const verdictWord = (v: Verdict): string => (!v.ok ? 'FAILED' : (v.gaps ?? []).length ? 'INCOMPLETE' : 'verified')
+const NO_RECEIPT = 'no receipt in the period'
+
+export const verdictWord = (v: Verdict): string => (!v.ok ? 'FAILED' : (v.gaps ?? []).length ? 'INCOMPLETE' :
+  (v.notes ?? []).some((n) => n.startsWith(NO_RECEIPT)) ? 'empty: nothing was recorded in this period' : 'verified')
 
 
 export type ExportGap = { batch: string; reason: string }
@@ -360,6 +363,12 @@ const periodOf = new WeakMap<object, string[]>()
 
 export function periodGaps(b: unknown): string[] {
   return b && typeof b === 'object' ? [...(periodOf.get(b) || [])] : []
+}
+
+export function dayStart(s: string, plus = 0): number | null {
+  const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T00:00:00` : NaN)
+  d.setDate(d.getDate() + plus)
+  return Number.isNaN(d.getTime()) ? null : Math.floor(d.getTime() / 1000)
 }
 
 export type ExportIn = {
@@ -488,7 +497,7 @@ export function bundleReport(b: Bundle, v: Verdict): string {
         return 0
       }
     }).reduce((a, x) => Math.max(a, x), 0)
-    lines.push(d.verdict === 'verified'
+    lines.push(d.verdict === 'verified' && !last ? `  ${dev}: recorded nothing in this period` : d.verdict === 'verified'
       ? `  ${dev}: verified: recorded and signed by device ${dev}, anchored by the server at time ${last}`
       : `  ${dev}: failed`)
     for (const r of d.reasons) lines.push(`    - ${r}`)
@@ -496,6 +505,8 @@ export function bundleReport(b: Bundle, v: Verdict): string {
   if (v.reasons.length) lines.push('Problems not tied to one device:', ...v.reasons.map((r) => `  - ${r}`))
   if ((v.gaps ?? []).length) lines.push('Gaps (parts of the period this bundle does not cover):', ...v.gaps.map((r) => `  - ${r}`))
   if (v.notes.length) lines.push('Notes:', ...v.notes.map((r) => `  - ${r}`))
-  lines.push('', 'This shows tamper evidence: what was recorded was not changed afterwards. It does not prove the records were true when made.')
+  lines.push('', (v.ok ? 'This shows tamper evidence: what was recorded was not changed afterwards.'
+    : 'The check failed: what is named above was changed, is missing or could not be read, so do not rely on this file.') +
+    ' It does not prove the records were true when made.')
   return lines.join('\n') + '\n'
 }

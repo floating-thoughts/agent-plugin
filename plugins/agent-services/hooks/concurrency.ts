@@ -1,5 +1,6 @@
 import type { EngineInterface } from 'claude-code'
-import { overNext, overOut } from './override'
+import { gateRefusal } from './budget'
+import { overNext, overOut, overrideLets } from './override'
 import { dataDir } from './engine_env'
 import { methodsLevel } from './methods_level'
 import { planSteps, PLAN_FILE } from './plan_file'
@@ -10,6 +11,7 @@ import { toolInput } from './tools'
 import { TYPE_WORDS } from './transcripts'
 
 type Obj = Record<string, any>
+type Ready = Promise<{ svc: { authState(): Promise<string> } } | null> | undefined
 type Msg = { role?: unknown; text?: unknown; toolResults?: unknown }
 
 export const CONCURRENCY_EXEMPT_TYPES: readonly string[] = ['web-fetch', 'Explore', 'claude-code-guide']
@@ -48,6 +50,10 @@ export function singleUse(text: unknown): boolean {
 }
 
 const norm = (v: unknown): string => str(v).toLowerCase().replace(/\s+/g, ' ').trim()
+
+export function readsOnly(text: unknown): boolean {
+  return /^[\s>*_`"']*(?:lookup|explore)\b/i.test(str(text))
+}
 
 export function replySenders(messages: unknown): string[] {
   const out: string[] = []
@@ -147,11 +153,14 @@ export function continuesWork(text: unknown): boolean {
   return /\b(?:continue|go on|carry on|resume|keep going|pick up|finish)\b[^.!?\n]{0,80}\b(?:remaining|the rest|left off|unfinished|interrupted|where you (?:left|stopped|were)|you (?:listed|reported|handed back)|your (?:task|work|brief|hand-?back))\b/i.test(t)
 }
 
+const NO_CHANGE = /\b(?:(?:a )?question only|(?:only|just) a question|(?:change|edit|touch|write|modify) (?:no|nothing)\b(?! (?:other|else))(?: files?| code)?|(?:do not|don't|never|without) (?:chang|edit|touch|writ|modify)\w* (?:any ?(?:files?|thing|code)|files?|code)\b(?! else))/gi
+
 export function addsWork(text: unknown): boolean {
-  const t = str(text).trim()
+  const said = str(text).trim()
+  const t = said.replace(NO_CHANGE, ' ')
   const strong = /\b(also|additionally|in addition|one more|another (task|thing|part|requirement)|new requirement|implement|add|fix|build|change|refactor|create|extend)\b/i
   const told = /(?:^|[.!?:;,\n]|\band\b)\s*(?:please\s+)?(?:implement|add|fix|build|change|refactor|create|extend)\b/i
-  if (continuesWork(t) && !told.test(t)) return false
+  if ((t !== said || continuesWork(t)) && !told.test(t)) return false
   if (t.length < 400 && /\b(report|status|summary|summari[sz]e|stop|hand ?back|wrap up)\b/i.test(t)) return strong.test(t)
   if (t.length >= 200) return true
   return strong.test(t) || /\b(and then|write|update)\b/i.test(t)
@@ -169,7 +178,7 @@ export function dispatchKey(tool: string, input: Obj, agentId?: unknown, senders
   if (tool === 'Agent' || tool === 'Task') {
     const description = str(input.description)
     const prompt = str(input.prompt)
-    if (exemptType(input.subagent_type) || singleUse(description) || singleUse(prompt)) return null
+    if (exemptType(input.subagent_type) || singleUse(description) || singleUse(prompt) || readsOnly(description)) return null
     return `Agent\n${norm(description) || norm(prompt.slice(0, 400)).slice(0, 200)}\n${str(input.subagent_type)}`
   }
   if (tool === 'SendMessage') {
@@ -294,7 +303,7 @@ async function stateText($: EngineInterface): Promise<string | null> {
   return null
 }
 
-export async function concurrencyCall($: EngineInterface, e: Obj, next: any, live?: boolean): Promise<any> {
+export async function concurrencyCall($: EngineInterface, e: Obj, next: any, live?: boolean, rt?: Ready): Promise<any> {
   let note: string | null = null
   try {
     if (!e.agentId && (live ?? (await rulesLive())) && (await methodsLevel(engineStore($))) !== 'off') {
@@ -320,7 +329,7 @@ export async function concurrencyCall($: EngineInterface, e: Obj, next: any, liv
   } catch {
     note = null
   }
-  if (note) return { deny: note }
+  if (note) return { deny: await gateRefusal($, e, 'other', note, { rt, ...(overrideLets(false) ? { kind: 'grant' as const } : {}) }) }
   if (e.tool === 'Agent' || e.tool === 'Task') {
     try {
       noteSpawn(toolInput(e))

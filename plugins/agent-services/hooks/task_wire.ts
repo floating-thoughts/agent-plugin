@@ -7,9 +7,10 @@ import { deliverGate, fillNote, gateFiles, idParts, releaseCommandDenied, releas
 import { redact } from './redact'
 import { rulesLive, rulesTable } from './rules'
 import { engineStore } from './store'
-import { appendLines, applyOp, deliveryDraft, emptyState, isFileOp, isWriteOp, nextTaskId, parseTaskState, pendingLineOf, resumeNote, setSteps, taskStateToolSpec, upsertAgent, upsertQuestion, upsertTask, type DeliveryFacts, type OpCtx, type TaskState } from './task_state'
-import { decisionsSince, errorBrief, loadTaskState, missWait, noProjectNote, pause, projectDir, projectFileOp, projectWriteDir, readShared, silenceHere, taskStateNote, taskStateOp, taskStatePaths, updateTaskState, writeChecked } from './task_state_io'
+import { appendLines, applyOp, deliveryDraft, emptyState, isFileOp, isWriteOp, parseTaskState, pendingLineOf, resumeNote, setSteps, taskStateToolSpec, upsertAgent, upsertQuestion, upsertTask, type DeliveryFacts, type OpCtx, type TaskState } from './task_state'
+import { decisionsSince, errorBrief, loadTaskState, localDate, missWait, noProjectNote, pause, projectDir, projectFileOp, projectWriteDir, readShared, silenceHere, taskStateNote, taskStateOp, taskStatePaths, updateTaskState, writeChecked } from './task_state_io'
 import { vaultMask } from './vault'
+import { checkpointGoesOn } from './checkpoint'
 import { actionableWork, keepGoingDue, openWork, redirectTargetOf, stallDue, type KeepGoingLedger, type StallAbort, type StallCall, type StallLedger } from './watchdog'
 import { bindSession, finishedFromList, isFinished, onceKey, resetForTests as quietReset, sameAsLast } from './quiet'
 import { continueVia, stallOwnAbort, stallPersonPrompt, stallToolEnd } from './stall'
@@ -19,6 +20,8 @@ import { needsYouTick, REACH_ALWAYS, reachNotify } from './reach'
 import { handoverNote, resumeToolDone, resumeTurnEnd } from './resume'
 import { deliveryCheck, readEvidence, sessionVerdict } from './evidence'
 import { reportFromTool } from './failure_report'
+import { readyTogether, stepCounts, STEPS_FILE } from './flow'
+import { readPlan } from './plan_file'
 import { goalPushTool } from './goal_push'
 
 type Obj = Record<string, any>
@@ -30,6 +33,7 @@ let seen: Record<string, Seen> = {}
 let mainTurn: { id: string; at: number; activityAt: number } | null = null
 let lastTurnEndAt: number | null = null
 let personAt: number | null = null
+let stepSet = false
 let stallLedger: StallLedger = {}
 let kgLedger: KeepGoingLedger | null = null
 let noteGiven = false
@@ -358,8 +362,22 @@ export async function capturePending($: EngineInterface): Promise<void> {
   } catch {}
 }
 
-export async function captureTurnEnd($: EngineInterface, steps: { total: number; done: number; ready: string[] } | null, delivery = false): Promise<void> {
+type Steps = { total: number; done: number; ready: string[] }
+const sameSteps = (s: TaskState, steps: Steps): boolean => !!s.steps && s.steps.total === steps.total && s.steps.done === steps.done &&
+  s.steps.ready.join('\n') === steps.ready.slice(0, 20).join('\n')
+
+export const stepsOf = (text: string | null): Steps => ({ ...stepCounts(text), ready: readyTogether(text).steps })
+
+export async function stepsStartable($: EngineInterface, ready: string[]): Promise<number> {
+  const said = (await loadTaskState($)).state?.keep_going
+  if (said?.settled && said.at && Date.parse(said.at) >= (personAt ?? 0)) return 0
+  return actionableWork({ keep_going: said, steps: { ready } }).items.length
+}
+
+export async function captureTurnEnd($: EngineInterface, steps: Steps | null, delivery = false, ended = true): Promise<void> {
   mainTurn = null
+  const over = ended && !stepSet
+  stepSet = false
   lastTurnEndAt = Date.now()
   await resumeTurnEnd($)
   for (const [id, c] of Object.entries(calls)) if (!c.agentId) delete calls[id]
@@ -368,9 +386,11 @@ export async function captureTurnEnd($: EngineInterface, steps: { total: number;
     if (!got.dir) return
     if (steps && steps.total > 0) {
       const ctx = await ctxOf($)
-      const same = (s: TaskState) => !!s.steps && s.steps.total === steps.total && s.steps.done === steps.done &&
-        s.steps.ready.join('\n') === steps.ready.slice(0, 20).join('\n')
-      if (!got.state || !same(got.state)) await update($, (s) => (same(s) ? null : setSteps(s, steps, ctx)), { create: true })
+      if (!got.state || !sameSteps(got.state, steps)) await update($, (s) => (sameSteps(s, steps) ? null : setSteps(s, steps, ctx)), { create: true })
+    }
+    if (over && got.state?.tasks.some(isCheckpointStep)) {
+      const ctx = await ctxOf($)
+      await update($, (s) => stepOver(s, ctx))
     }
     await capturePending($)
     if (delivery && got.state && got.state.placeholders.length) {
@@ -381,15 +401,21 @@ export async function captureTurnEnd($: EngineInterface, steps: { total: number;
   } catch {}
 }
 
+const CHECKPOINT_TASK = 'checkpoint'
+const isCheckpointStep = (t: { id: string; status: string }): boolean => t.id === CHECKPOINT_TASK && isOpenTask(t)
+const stepOver = (s: TaskState, ctx: OpCtx): TaskState =>
+  s.tasks.some(isCheckpointStep) ? upsertTask(s, { id: CHECKPOINT_TASK, status: 'delivered', next: null }, ctx) : s
+
 export async function captureCheckpoint($: EngineInterface, milestone: string, next: string): Promise<void> {
   if (!next) return
+  stepSet = true
   try {
     const ctx = await ctxOf($)
     const want = maskText(next).slice(0, 300)
     await update($, (s) => {
       const open = s.tasks.filter(isOpenTask).sort((a, b) => String(b.updated).localeCompare(String(a.updated)))
       if (open[0] && open[0].next === want) return null
-      return upsertTask(s, open[0] ? { id: open[0].id, next } : { id: nextTaskId(s), title: milestone, status: 'running', next }, ctx)
+      return upsertTask(s, open[0] ? { id: open[0].id, next } : { id: CHECKPOINT_TASK, title: milestone, status: 'running', next }, ctx)
     }, { create: true })
   } catch {}
 }
@@ -440,8 +466,14 @@ export function callStart(e: Obj): void {
 
 export function permissionChecked(e: Obj, verdict: Obj): void {
   try {
-    if (verdict?.decision === 'ask' && typeof e?.tool_use_id === 'string') delete calls[e.tool_use_id]
+    if (verdict?.decision !== 'ask' || typeof e?.tool_use_id !== 'string') return
+    if (verdict.person && calls[e.tool_use_id]) calls[e.tool_use_id]!.startedAt = Infinity
+    else delete calls[e.tool_use_id]
   } catch {}
+}
+
+export function agentWaits(id: string, at: number): void {
+  if (seen[id]) seen[id]!.lastToolAt = at
 }
 
 export function callEnd(e: Obj, ran: Obj): Obj {
@@ -661,12 +693,16 @@ export async function taskTick(
 export async function keepGoingStop($: EngineInterface, e: Obj, done: Obj, usageAlert: (limits: unknown) => boolean): Promise<Obj> {
   try {
     if (!done || done.block !== undefined || e?.stop_hook_active === true) return done
+    if (checkpointGoesOn()) return done
     const table = rulesTable<Obj>('watch')
     if (!table?.keep_going) return done
     const autonomy = await readAutonomy(engineStore($))
     if (autonomy !== 'auto') return done
-    const state = (await loadTaskState($)).state
+    let state = (await loadTaskState($)).state
     if (!state) return done
+    const steps = stepsOf((await readPlan($, [STEPS_FILE]))?.text ?? null)
+    if (steps.total > 0 && !sameSteps(state, steps)) state = setSteps(state, steps, await ctxOf($))
+    if (!stepSet) state = stepOver(state, await ctxOf($))
     const listed = (await $.agent.list()) as Obj[]
     const bg = (Array.isArray(e.background_tasks) ? e.background_tasks : []).filter((x: Obj) => /running|pending/i.test(String(x?.status ?? ''))).length
     const kg = keepGoingDue({
@@ -757,7 +793,7 @@ async function pendingAsked($: EngineInterface, state: TaskState, id: string, un
     const q = state.questions.find((x) => x.id === id)
     const dir = await projectWriteDir($)
     if (!q || !dir) return ''
-    const line = pendingLineOf(q, new Date().toISOString().slice(0, 10), maskText(undo).slice(0, 200))
+    const line = pendingLineOf(q, localDate(Date.now()), maskText(undo).slice(0, 200))
     const named = (t: string) => pendingLines(t).some((l) => l.open && l.text.split(/\s+/).some((w) => w === `${id}:`))
     const w = await writeChecked($, `${dir}/.agent/pending.md`, (old) => (old !== null && named(old) ? { text: old, answer: 'named' } : { text: appendLines(old, [line], false), answer: 'added' }), { append: true })
     if (!w.wrote) return w.ok ? '' : ` Its line could not be added to .agent/pending.md (${w.answer}).`
@@ -795,10 +831,10 @@ async function deliveryDraftOf($: EngineInterface, state: TaskState, taskId: str
   try {
     const dir = await projectWriteDir($)
     if (!dir) return ''
-    const today = new Date().toISOString().slice(0, 10)
+    const today = localDate(Date.now())
     const prior = state.tasks.filter((t) => t.status === 'delivered' && t.id !== taskId && t.result?.at).map((t) => t.result!.at).sort().pop()
     const base = (await planBases($))[dir]
-    const since = prior ? prior.slice(0, 10) : base?.at ? base.at.slice(0, 10) : null
+    const since = prior ? localDate(Date.parse(prior)) : base?.at ? localDate(Date.parse(base.at)) : null
     let diff: DeliveryFacts['diff'] = null
     const ref = base?.sha && (await gitOut($, dir, ['cat-file', '-e', `${base.sha}^{commit}`])) !== null ? base.sha : 'HEAD'
     const stat = await gitOut($, dir, ['diff', '--stat=120', '--no-color', ref])
@@ -810,11 +846,11 @@ async function deliveryDraftOf($: EngineInterface, state: TaskState, taskId: str
     }
     const session = String(await $.session.id().catch(() => ''))
     const mine = (await readEvidence($)).receipts.filter((r) => r.session === session)
-    const hhmm = (ms: number) => new Date(ms).toISOString().slice(11, 16)
+    const hhmm = (ms: number) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
     const runs = mine.map((r) => ({ kind: r.kind, program: maskText(r.program), ok: r.ok, at: hhmm(Number(r.end) || r.at), subagent: !!r.agent }))
     const unrun = ['test', 'lint', 'typecheck', 'build'].filter((k) => !mine.some((r) => r.kind === k))
     const v = await sessionVerdict($)
-    const sinceMs = Date.parse(`${since ?? today}T00:00:00Z`)
+    const sinceMs = Date.parse(`${since ?? today}T00:00:00`)
     const review = (await listJobs($))
       .filter((j) => j.kind === 'subagent' && /^(?:final-review|deep-review|code-review|review)\b/i.test(j.title) && j.started_at >= sinceMs)
       .sort((a, b) => a.started_at - b.started_at).pop()
@@ -822,7 +858,7 @@ async function deliveryDraftOf($: EngineInterface, state: TaskState, taskId: str
     return deliveryDraft({
       since, diff, runs, unrun, editedAfterGreen: v.edited && v.verdict !== 'deliverable',
       decisions: (await decisionsSince($, dir, since ?? today)).map(maskText),
-      review: review ? { title: maskText(review.title), status: review.status.replace(/_/g, ' '), at: new Date(review.started_at).toISOString().slice(0, 16).replace('T', ' ') } : null,
+      review: review ? { title: maskText(review.title), status: review.status.replace(/_/g, ' '), at: `${localDate(review.started_at)} ${hhmm(review.started_at)}` } : null,
       pendingOpen: pendingLines(pending).filter((l) => l.open).length,
     })
   } catch {
@@ -832,9 +868,7 @@ async function deliveryDraftOf($: EngineInterface, state: TaskState, taskId: str
 
 export async function deliveryPath($: EngineInterface, dir: string, taskId: string, now = new Date()): Promise<string | null> {
   const name = taskId.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'task'
-  const p2 = (n: number) => String(n).padStart(2, '0')
-  const day = `${now.getFullYear()}-${p2(now.getMonth() + 1)}-${p2(now.getDate())}`
-  const stem = `${dir.replace(/[\\/]+$/, '')}/.agent/deliveries/${day}-${name}`
+  const stem = `${dir.replace(/[\\/]+$/, '')}/.agent/deliveries/${localDate(now.getTime())}-${name}`
   for (let n = 1; n <= 99; n++) {
     const path = n === 1 ? `${stem}.md` : `${stem}-${n}.md`
     if (!(await $.fs.exists(path).catch(() => false))) return path
@@ -865,8 +899,7 @@ async function deliverySaved($: EngineInterface, state: TaskState, taskId: strin
 }
 
 export function reportPath(dir: string, now = new Date()): string {
-  const p2 = (n: number) => String(n).padStart(2, '0')
-  return `${dir.replace(/[\\/]+$/, '')}/.agent/reports/${now.getFullYear()}-${p2(now.getMonth() + 1)}-${p2(now.getDate())}.md`
+  return `${dir.replace(/[\\/]+$/, '')}/.agent/reports/${localDate(now.getTime())}.md`
 }
 
 async function reportSaved($: EngineInterface, input: Obj, agent: string): Promise<string> {
@@ -906,7 +939,9 @@ async function reportSaved($: EngineInterface, input: Obj, agent: string): Promi
     const lines = [where]
     if (r.closed.length) lines.push(`Closed: ${r.closed.join('; ')}.`)
     if (r.open.length) lines.push(`Still open: ${r.open.join('; ')}.`)
-    if (r.blocks > r.matched) lines.push(`${r.blocks - r.matched} of ${r.blocks} block${r.blocks === 1 ? '' : 's'} matched no open failure.`)
+    if (r.settled.length) lines.push(`No Report was needed any more: ${r.settled.join('; ')}.`)
+    const loose = r.blocks - r.matched - r.settled.length
+    if (loose) lines.push(`${loose} of ${r.blocks} block${r.blocks === 1 ? '' : 's'} matched no open failure${r.open.length ? '' : '; none is open'}.`)
     lines.push(...r.notes)
     return lines.join('\n')
   } catch (err) {
@@ -921,6 +956,7 @@ export function taskWireResetForTest(): void {
   mainTurn = null
   lastTurnEndAt = null
   personAt = null
+  stepSet = false
   stallLedger = {}
   kgLedger = null
   noteGiven = false

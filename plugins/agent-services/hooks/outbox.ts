@@ -55,7 +55,7 @@ export const partName = (day: string, session: string, n: number): string =>
 const cut = (s: string, n: number): string => (s.length > n ? s.slice(0, n > 0 && /[\uD800-\uDBFF]/.test(s[n - 1]!) ? n - 1 : n) : s)
 const clean = (s: string | null | undefined, n: number): string | null => (s == null ? null : cut(redact(String(s)), n))
 
-export function redactRequest(text: string | null | undefined): string | null {
+export function redactRequest(text: string | null | undefined, secret: readonly string[] = REQUEST_SECRET): string | null {
   if (text == null) return null
   if (!text) return text
   let obj: unknown
@@ -66,8 +66,8 @@ export function redactRequest(text: string | null | undefined): string | null {
   }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return text
   const o = obj as Record<string, unknown>
-  if (!REQUEST_SECRET.some((k) => k in o)) return text
-  for (const k of REQUEST_SECRET) if (k in o) o[k] = '[redacted]'
+  if (!secret.some((k) => k in o)) return text
+  for (const k of secret) if (k in o) o[k] = '[redacted]'
   return JSON.stringify(o)
 }
 
@@ -75,6 +75,7 @@ export class Outbox {
   readonly dir: string
   readonly session: string
   private fs: OutboxFs
+  private readonly secret: readonly string[]
   private now: () => number
   private files = new Map<string, FileBuf>()
   private parts = new Map<string, { n: number; before: number }>()
@@ -85,8 +86,9 @@ export class Outbox {
   private stopped = false
   private readonly marker: string | null
 
-  constructor(opts: { fs: OutboxFs; dir: string; session: string; now: () => number; marker?: string | null }) {
+  constructor(opts: { fs: OutboxFs; dir: string; session: string; now: () => number; marker?: string | null; secret?: readonly string[] }) {
     this.fs = opts.fs
+    this.secret = [...REQUEST_SECRET, ...(opts.secret ?? [])]
     this.dir = opts.dir.replace(/[\\/]+$/, '')
     this.session = session8(opts.session)
     this.now = opts.now
@@ -127,7 +129,7 @@ export class Outbox {
       method: r.method,
       route: cut(r.route, ROUTE_LIMIT),
       preview: Boolean(r.preview),
-      body_text: clean(redactRequest(r.body), TEXT_LIMIT),
+      body_text: clean(redactRequest(r.body, this.secret), TEXT_LIMIT),
       status: null,
       response_text: null,
       error: null,

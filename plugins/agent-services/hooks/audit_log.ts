@@ -17,7 +17,7 @@ export const AUDIT_GENESIS = '0'.repeat(64)
 export const AUDIT_RULES: readonly string[] = [
   'acceptance_lock', 'brief_contract', 'budget_bytes', 'budget_edits', 'budget_files', 'command_guard',
   'dispatch_cycle', 'dispatch_depth', 'other', 'override', 'ownership', 'plan_hold', 'project_lock',
-  'release_hold', 'service_check', 'steps_claim', 'steps_gate', 'test_lock', 'test_unlock', 'usage_line', 'webmail',
+  'release_hold', 'routing', 'service_check', 'steps_claim', 'steps_gate', 'test_lock', 'test_unlock', 'usage_line', 'webmail',
 ]
 
 export type AuditKind = 'refuse' | 'hold' | 'grant'
@@ -138,6 +138,7 @@ export function auditRuleOf(reason: unknown, fallback: string): string {
   if (r.startsWith('agent-services dispatch contract:')) return 'brief_contract'
   if (r.startsWith('agent-services dispatch depth:')) return 'dispatch_depth'
   if (r.startsWith('agent-services dispatch cycle:')) return 'dispatch_cycle'
+  if (r.startsWith('agent-services routing: refused')) return 'routing'
   const budget = /^agent-services change budget \((files|edits|bytes)\):/.exec(r)
   if (budget) return `budget_${budget[1]}`
   if (/" is held: placeholder /.test(r)) return 'release_hold'

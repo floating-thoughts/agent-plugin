@@ -50,6 +50,7 @@ export type Stage = {
   cwdUnknown?: boolean
   envAssigns?: { name: string; value: string; dynamic?: boolean }[]
   wrappers?: string[]
+  asked?: string[]
 }
 
 export function literal(s: string): string {
@@ -2302,9 +2303,13 @@ type PsArgClass =
   | { kind: 'text'; value: string }
   | { kind: 'dynamic' }
 
+const PS_OPERATOR = /^-(?:[ci]?(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|contains|notcontains|in|notin|replace|split)|join|and|or|xor|is|isnot)$/i
+const PS_ENCODING = /^\[(?:system\.)?text\.(?:ascii|unicode|utf8|utf32)encoding\]::new\(\s*(?:\$(?:true|false)\s*(?:,\s*\$(?:true|false)\s*){0,2})?\)$/i
+
 function classifyPsArg(arg: PsChainArg, scope: Scope): PsArgClass {
   const raw = arg.raw.trim()
   if (!raw || raw === '@()') return { kind: 'non-text' }
+  if (PS_ENCODING.test(raw)) return { kind: 'non-text' }
   const s = arg.script
   if (s.unscreenable || s.pipes.length !== 1 || s.pipes[0]!.length !== 1) return { kind: 'dynamic' }
   const st = s.pipes[0]![0]!
@@ -4195,7 +4200,32 @@ export function winSegment(part: string): string {
   return /^\.+$/.test(part) ? part : part.replace(/[. ]+$/, '') || part
 }
 
+const CREDENTIAL = new RegExp('credential|secret|token|passw|pgpass|netrc|npmrc|pypirc|kube(?!rnetes)|gcloud|(?<!mon|don|tur|hoc|joc)key(?!board|word|frame|note|stroke)|' +
+  'auth(?!or(?!i[sz]))|\\.(?:pem|p12|pfx|ppk|jks|kdbx|gpg|asc|ovpn|tfvars|tfstate)\\b|(?:^|/)(?:id_|hosts\\.ya?ml$|shadow$|service.?account|ntuser)|' +
+  '\\.(?:ssh|gnupg|aws|azure|docker|password-store)(?:/|$)|_history', 'i')
+const HOME_ROOT = /^(?:~|\/HOME|\/root|(?:[A-Za-z]:)?(?:\/.*)?\/(?:[Uu]sers|USERS|home)\/[^/]+)(?=\/|$)/
+
+export function credentialLike(path: string): boolean {
+  const p = path.replace(/^.*::/, '').replace(/[\\/]+(?:\.[\\/]+)*/g, '/').replace(/(?<=.)\/\.?$/, '')
+  if (CREDENTIAL.test(p) || /^(?:\/|[a-z]:(?:\/?|[^/].*)|c:\/(?:local)?appdata(?:\/.*)?|c:\/codex)$/i.test(p) || /^(?:~|\/|[a-z]:).*\/\.\.(?:\/|$)|(?:^|\/)\.\.\/\.\.(?:\/|$)/i.test(p)) return true
+  const home = HOME_ROOT.exec(p)
+  return !!home && /^(?:$|\/[._](?!(?:agent-services(?:\/codex)?$|(?:agent-services|agents|claude|codex)\/))|\/appdata(?!\/local\/temp\/)|\/library(?:\/|$))/i.test(p.slice(home[0].length))
+}
+
+let wide = false
+export function screenWidely<T>(run: () => T): T {
+  wide = true
+  try { return run() } finally { wide = false }
+}
+export function wideSecret(path: string): boolean {
+  return wide && (credentialLike(path) || /\.agent-services(?:[\\/]codex)?[\\/]*$/i.test(path))
+}
+export function wideGlob(pattern: string): boolean {
+  return wide && (/[*?]/.test(pattern) || !/\w\(|\]::/.test(pattern)) && (!new RegExp(`\\.${SOURCE}$`, 'i').test(pattern) || credentialLike(pattern.replace(/[*?]/g, '')))
+}
+
 function isSecretLiteralPath(path: string): boolean {
+  if (wideSecret(path)) return true
   const norm = canonicalProcPath(path)
   if (/^(?:\/)?proc\/(?:\d+|self|thread-self|\$\$)\/(?:task\/(?:\d+|self)\/)?environ$/i.test(norm)) return true
   const viaCwd = /^\/proc\/(?:\d+|self|thread-self|\$\$)\/(?:task\/(?:\d+|self)\/)?cwd\/(.+)$/i.exec(norm)
@@ -4658,6 +4688,8 @@ function screenInterpreterCode(
   }
 
   let dumpsEnv = false
+  const isMembership = (at: number, end: number) => /(['"])[^'"\n]*\1\s+(?:not\s+)?in\s+$/.test(code.slice(0, at)) &&
+    /^\s*(?:$|[),:;\]}?\n]|&&|\|\||(?:and|or|if|else)\b)/.test(code.slice(end))
   if (lang === 'python') {
     const importedOs = /\b(?:import\s+(?:os|posix|nt)|from\s+(?:os|posix|nt)\s+import)\b/.test(code)
     const importedEnviron = /\bfrom\s+(?:os|posix|nt)\s+import\b[^;\n]*\benvironb?\b/.test(code)
@@ -4666,7 +4698,7 @@ function screenInterpreterCode(
       const after = code.slice(m.index! + m[0].length)
       const isSingle = /^\s*(?:\[\s*['"][^'"]+['"]\s*\]|\.get\s*\(\s*['"][^'"]+['"]|\.keys\s*\(\s*\))/.test(after)
       const isImportDecl = /\bimport\s+[^;\n]*$/.test(code.slice(Math.max(0, m.index! - 60), m.index!))
-      if (!isSingle && !isImportDecl) { dumpsEnv = true; break }
+      if (!isSingle && !isImportDecl && !isMembership(m.index!, m.index! + m[0].length)) { dumpsEnv = true; break }
     }
     if (!dumpsEnv && (/\bgetattr\s*\(\s*[A-Za-z_]\w*\s*,\s*['"]environb?['"]\s*\)/.test(code) ||
       /\b[A-Za-z_]\w*\.__dict__\s*\[\s*['"]environb?['"]\s*\]/.test(code))) {
@@ -4691,7 +4723,7 @@ function screenInterpreterCode(
       const before = code.slice(Math.max(0, m.index! - 80), m.index!)
       const isNamedProp = /^\s*(?:\.\s*(?!toString\b|valueOf\b|hasOwnProperty\b)[A-Za-z_$][\w$]*|\[\s*['"][^'"]+['"]\s*\])/.test(after)
       const isNamedDestruct = /\{\s*[A-Za-z_$][\w$,:\s=]*\}\s*=\s*$/.test(before) && !/\.\.\./.test(before)
-      if (!isNamedProp && !isNamedDestruct) { dumpsEnv = true; break }
+      if (!isNamedProp && !isNamedDestruct && !isMembership(m.index!, m.index! + m[0].length)) { dumpsEnv = true; break }
     }
     if (/\bDeno\.env\.toObject\b/.test(code)) dumpsEnv = true
   } else if (lang === 'perl') {
@@ -6793,7 +6825,8 @@ function calls(stage: Stage, pipe: Pipeline, pipeIndex: number, depth: number, s
   }
 
   const headGroup = stage.groups.find((g) => g.head)
-  if (shell === 'powershell' && headGroup && (stage.callOp || stage.words.length > 0)) {
+  const isValue = !stage.callOp && !stage.dotSource && !!stage.words[0] && !stage.words[0].quoted && PS_OPERATOR.test(stage.words[0].value)
+  if (shell === 'powershell' && headGroup && !isValue && (stage.callOp || stage.words.length > 0)) {
     const extraWords = stage.words
     const resolved = resolveHeadCommand(headGroup, scope)
     if (resolved.dynamic) {
@@ -6936,6 +6969,11 @@ function calls(stage: Stage, pipe: Pipeline, pipeIndex: number, depth: number, s
     resolvedWords.push(...stage.words)
   }
 
+  if (shell === 'powershell' && /^get-(?:item|childitem)$/.test(psProgram(stage.words[0]?.value ?? ''))) {
+    const unset = (v: string) => /^\$(?!_$|args$)[\w:]+$/i.test(v) && !scope.vars.has(normPsVar(v)) &&
+      !/\b(?:function|filter|param)\b/i.test(scope.budget.text ?? '') && !new RegExp('\\' + v + '\\s+in\\b', 'i').test(scope.budget.text ?? '')
+    stage.asked = stage.words.slice(1).map((sw) => evalPsWord(sw, scope) ?? (psKnownDirWord(sw, scope) ?? (unset(sw.value) ? '\u0000' : sw.value)))
+  }
   const effWords = wordsChanged ? resolvedWords : stage.words
   const w = effWords.map((x) => x.value)
   const rawHead = w[0] ?? ''
@@ -6965,7 +7003,7 @@ function calls(stage: Stage, pipe: Pipeline, pipeIndex: number, depth: number, s
   }
 
   if (headDynamic) fail('unresolved expansion in command position')
-  if (hasUnresolvedReaderArg(shell, program, effWords, unresolvedIndices)) {
+  if (hasUnresolvedReaderArg(shell, program, effWords, unresolvedIndices) || (shell === 'cmd' && /^(?:type|more)$/.test(program) && args.some((a) => /\$[\w{(]|\u0000/.test(a)))) {
     fail('unresolved expansion in screened reader: ' + program)
   }
   if (program === 'git') {
@@ -7315,7 +7353,10 @@ function calls(stage: Stage, pipe: Pipeline, pipeIndex: number, depth: number, s
     }
     const cmdWords = effWords.slice(i)
     if (cmdWords.length > 0) {
-      const piped = pipedText(pipe, pipeIndex, scope)
+      const from = pipe[0]!.words.map((x) => x.value)
+      const names = /^(?:ls|find)$/.test(from[0] ?? '') ? from.filter((a, k) => k > 0 && (from[0] === 'ls' ? !a.startsWith('-') : /^-i?(?:name|path)$/.test(from[k - 1]!)) &&
+        [a.replace(/\*/g, 'x'), a.replace(/\*/g, '')].some(isSecretLiteralPath)) : []
+      const piped = names.length ? names.join(' ') : pipedText(pipe, pipeIndex, scope)
       if (piped !== null && piped.trim()) {
         const items = piped.trim().split(/\s+/).map(shellWord)
         if (replaceStr) {
@@ -7898,4 +7939,230 @@ export function gitTakesEverything(stage: Stage): boolean {
   const include = paths.filter((p) => git.literal || !/^:(?:[!^]|\([^)]*(?:exclude|[!^])[^)]*\))/.test(p))
   return include.some((p) => broadPathspec(p, git.literal, stage.shell === 'powershell' || stage.shell === 'cmd')) ||
     (!include.length && (all || paths.length > 0))
+}
+
+
+const VAL = "[\\w .\\\\/:~+-]+"
+const LIT = `'${VAL}'`
+const SOURCE = '(?:pyi?|ipynb|[jt]sx?|[mc]js|css|scss|html?|vue|svg|go|rs|java|kt|rb|php|[ch](?:c|pp)?|cs|swift|sql|luau?|ps1|bat|md|rst)'
+const PS_UNSURE = /@['"]|[\u2018-\u201e]|\[ref\]|\bset-item|variable:|psvariable|executioncontext|\$[\w:{}]+\s*(?:,\s*\$[\w:{}]+\s*)+=|\b(?:new-item|(?<![-$.])ni)\b(?![^;|\n]*-itemtype\s+['\"]?(?:directory|file)\b)|(?<![-$.\w])(?:sv|nv|gv|si|iex|icm|ipmo|ren|rni|sal|nal|filter|function|param|class|enum|using|switch|catch|trap|process|begin|cmd|powershell|pwsh|wsl|bash|sh|zsh|ssh)(?:\.exe)?(?![\w.])|-(?:o|p|e|w)v\b|-(?:out|pipeline|error|warning|information)?va(?:r\w*)?\b|-(?:out|pipeline|error|warning|information)v\b|variable\b(?<=-\w+)|invoke-|start-(?:process|job|thread)|alias|psdefault|import-module|add-type|add-member|(?<![${])env:|environmentvariable|link|junction|rename|(?:^|[;{(|\n])\s*\.\s/i
+const PS_FOLDERS: Record<string, string> = { home: '~', pwd: '.', 'env:userprofile': '~', 'env:temp': 'C:/TEMP', 'env:tmp': 'C:/TEMP',
+  'env:systemroot': 'C:/WINDOWS', 'env:windir': 'C:/WINDOWS', 'env:appdata': 'C:/APPDATA', 'env:localappdata': 'C:/LOCALAPPDATA', 'env:codex_home': 'C:/CODEX' }
+
+function psContext(text: string): { kind: string; depth: number[] } | null {
+  let kind = ''
+  const depth: number[] = []
+  const open: string[] = []
+  let level = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!
+    const top = open.at(-1)
+    depth.push(level)
+    if (top === "'" || top === '"') {
+      kind += top === "'" ? 's' : 'd'
+      if (c === '`' && top === '"') { depth.push(level); kind += 'd'; i++ }
+      else if (c === top) open.pop()
+      else if (top === '"' && c === '$' && text[i + 1] === '(') { depth.push(level++); kind += 'c'; open.push('('); i++ }
+    } else {
+      kind += 'c'
+      if (c === '`' || c === '#') return null
+      if (c === "'" || c === '"') open.push(c)
+      else if (/[({[]/.test(c)) { open.push(c); level++ }
+      else if (/[)}\]]/.test(c)) { if ('({['[')}]'.indexOf(c)] !== open.pop()) return null; level-- }
+    }
+  }
+  return open.length ? null : { kind, depth }
+}
+
+function psPut(text: string, name: string, value: string, listed: boolean): string | null {
+  const ctx = psContext(text)
+  if (!ctx) return null
+  let out = ''
+  let at = 0
+  for (const m of text.matchAll(new RegExp(`\\$(?:\\{${name}\\}|${name}(?![\\w:]))`, 'gi'))) {
+    const i = m.index!
+    const kind = ctx.kind[i]
+    if (kind === 's') continue
+    let end = i + m[0].length
+    out += text.slice(at, i)
+    at = end
+    if (kind === 'd') { out += value; continue }
+    const tail = text.slice(end)
+    const member = /^\.(fullname|path|providerpath|name)\b(?![(.[])/i.exec(tail)
+    if (member) at = end += member[0].length
+    if (/[\w./\\]$/.test(text.slice(0, i)) || (!member && (listed ? /^[.[]/ : /^\[/).test(tail))) return null
+    const more = /^[\\/][\w./\\-]*/.exec(text.slice(end))?.[0] ?? ''
+    at = end + more.length
+    out += "'" + (member && /^name$/i.test(member[1]!) ? value.split(/[\\/]/).pop()! : value) + more + "'"
+  }
+  return out + text.slice(at)
+}
+
+function psFold(text: string): string {
+  const join = (_: string, a: string, b: string) => "'" + a.replace(/^'|'$/g, '').replace(/[\\/]+$/, '') + '/' + b.replace(/^'|'$/g, '').replace(/^[\\/]+/, '') + "'"
+  const part = `(${LIT}|(?!-)[\\w.\\\\/:~][\\w.\\\\/:~-]*)`
+  const call = `Join-Path\\s+(?:-Path\\s+)?${part}\\s+(?:-ChildPath\\s+)?${part}`
+  for (let was = ''; was !== text;) {
+    was = text
+    text = text.replace(new RegExp(`(?<![\\w'"\`$)}])"(${VAL})"(?!["\\w])`, 'g'), "'$1'")
+      .replace(/\((?:get-location|pwd)\)(?:\.path)?(?![\w.])/gi, "'.'")
+      .replace(new RegExp(`\\(\\s*${call}\\s*\\)(?![.[])`, 'gi'), join)
+      .replace(new RegExp(`(?<==\\s*)${call}(?=\\s*(?:[;\\n}]|$))`, 'gi'), join)
+      .replace(/\[(?:bitconverter\]::tostring|convert\]::tobase64string)\((\[io\.file\]::readallbytes\('[^']*'\))\)/gi, '$1')
+      .replace(new RegExp(`\\(\\s*(${LIT})\\s*\\)(?![.[\\w])`, 'g'), (all, lit, i: number, whole: string) => /[\w\]$@]$/.test(whole.slice(0, i)) ? all : ' ' + lit)
+  }
+  return text
+}
+
+function psListOf(text: string): { values: string[]; listed: boolean } | null {
+  const src = text.trim().replace(/^@?\(([^()]*)\)$/, '$1').trim()
+  const range = /^(\d{1,4})\s*\.\.\s*(\d{1,4})$/.exec(src)
+  if (range) {
+    const [a, z] = [Number(range[1]), Number(range[2])]
+    return z >= a && z - a < 32 ? { values: Array.from({ length: z - a + 1 }, (_, i) => String(a + i)), listed: false } : null
+  }
+  if (new RegExp(`^(?:${LIT}|\\d+)(?:\\s*,\\s*(?:${LIT}|\\d+))*$`).test(src)) return { values: src.split(',').map((v) => v.trim().replace(/^'|'$/g, '')), listed: false }
+  const words = /^(?:get-childitem|gci|ls|dir)((?:\s+(?:'[^'\s]+'|[\w.*\\/:~-]+))+)$/i.exec(src)?.[1]!.trim().split(/\s+/).map((w) => w.replace(/^'|'$/g, ''))
+  if (!words) return null
+  const b = psArguments(words, ['path', 'literalpath', 'filter', 'include'], ['file', 'force', 'recurse'])
+  const paths = [...b.positional, ...(b.bound.get('path') ?? []), ...(b.bound.get('literalpath') ?? [])]
+  const names = [...(b.bound.get('filter') ?? []), ...(b.bound.get('include') ?? [])]
+  if (b.unknown || paths.length > 1 || names.length > 1) return null
+  const full = names.length ? (paths[0] ?? '.').replace(/[\\/]+$/, '') + '/' + names[0] : paths[0] ?? ''
+  return new RegExp(`^(?:[\\w.:~-]+[\\\\/])*[\\w-]*\\*[\\w-]*\\.${SOURCE}$`, 'i').test(full) ? { values: [full.replace('*', 'x')], listed: true } : null
+}
+
+function psUnroll(text: string): string | null {
+  const ctx = psContext(text)
+  if (!ctx) return null
+  const close = (i: number) => { let j = i + 1; while (j < text.length && !(ctx.kind[j] === 'c' && ctx.depth[j] === ctx.depth[i]! + 1 && /[)}\]]/.test(text[j]!))) j++; return j }
+  for (const m of text.matchAll(/\bforeach\s*\(\s*\$(\w+)\s+in\s|\|\s*(?:foreach-object|foreach|%)\s*\{/gi)) {
+    const i = m.index!
+    if (ctx.kind[i] !== 'c') continue
+    let from = i
+    let name = '_'
+    let list: string
+    let body: number
+    if (m[1]) {
+      const head = i + m[0].indexOf('(')
+      name = m[1]
+      list = text.slice(i + m[0].length, close(head))
+      body = close(head) + 1
+      while (/\s/.test(text[body] ?? '')) body++
+      if (text[body] !== '{') continue
+    } else {
+      body = i + m[0].length - 1
+      while (from > 0 && ctx.depth[from - 1]! >= ctx.depth[i]! && !(ctx.depth[from - 1] === ctx.depth[i] && ctx.kind[from - 1] === 'c' && /[;\n|={([]/.test(text[from - 1]!))) from--
+      if (text[from - 1] === '|') continue
+      list = text.slice(from, i)
+    }
+    const items = psListOf(list)
+    const end = close(body)
+    const code = text.slice(body + 1, end)
+    if (!items || new RegExp(`foreach\\s*\\(\\s*\\$${name}\\b`, 'i').test(code)) continue
+    if ((name === '_' && /\|[^|]*\{/.test(code)) || /location|\b(?:cd|chdir|sl|pushd|popd)\b/i.test(code)) continue
+    if (items.listed && /\.\w+\s*\(|-[ic]?(?:replace|split|join|f)\b|\+|\[(?!io\.file\]::read)|basename|extension/i.test(code.replace(/\[io\.file\]::read\w+\(/gi, ''))) continue
+    const bodies = items.values.map((v) => psPut(code, name, v, items.listed))
+    if (bodies.includes(null)) continue
+    return text.slice(0, from) + (items.listed ? list + '; ' : '') + '$( ' + bodies.join('; ') + ' )' + text.slice(end + 1)
+  }
+  return null
+}
+
+function psOnlyShown(script: Script, name: string): boolean {
+  const used = new RegExp(`\\$(?:\\{(?:${name}|_)\\}|(?:${name}|_)(?!\\w))`, 'i')
+  const shows = /^(?:if|elseif|else|for|foreach|while|write-(?:output|host)|(?:where|foreach|select|sort|measure|group)-object|convert(?:to|from)-json|format-(?:table|list)|out-(?:string|null)|select-string|exit)$/
+  const uses = (s: Stage) => used.test(s.source.replace(new RegExp(`^\\$${name}\\s*=`, 'i'), ''))
+  return !script.unscreenable && script.pipes.every((pipe) => pipe.every((s, i) => {
+    const head = s.words[0]
+    const plain = !head || head.quoted || /^(?:[$\d-]|\u0000)/.test(head.value)
+    const fed = i > 0 && pipe.slice(0, i).some(uses)
+    if ((uses(s) || fed) && (s.callOp || s.redirects.length || s.psChains?.some((c) => c.steps.some((x) => x.op === '::' || (x.args && !psSafeMethod(x.name ?? '')))) ||
+      !(plain || shows.test(psProgram(head!.value)) || (fed && !uses(s) && psProgram(head!.value) === 'set-content')))) return false
+    return s.groups.every((g) => psOnlyShown(g.script, name))
+  }))
+}
+
+function psKnownForm(command: string): string | null {
+  if (/^\s*apply_patch\s+@'\r?\n\*\*\* Begin Patch(?:(?!\n'@)[\s\S])*\n'@\s*$/.test(command)) return "apply_patch 'patch'"
+  if (command.length > 6000 || PS_UNSURE.test(command.replace(/\bcmd(?:\.exe)? \/c (?="?type )/gi, ''))) return null
+  const sets = [...command.matchAll(/\$\{?((?:\w+:)?\w+)\}?\s*([-+*\/%]|\?\?)?=(?!=)\s*([^;\n}]*)/g)].map((m) => ({ name: m[1]!.toLowerCase().replace(/^(?:global|script|local|private|using):/, ''), op: m[2], to: m[3]! }))
+  const count = (name: string) => sets.filter((s) => s.name === name).length
+  if (sets.some((s) => s.op || (count(s.name) > 1 && !/^\d+$/.test(s.to.trim())))) return null
+  let text: string | null = command
+  for (const [name, value] of Object.entries(PS_FOLDERS)) {
+    if (count(name) || !command.toLowerCase().includes('$' + name) || (name === 'pwd' && /location|(?<![\w.-])(?:cd|chdir|sl|pushd|popd)\b/i.test(command))) continue
+    text = text && psPut(text, name, value, false)
+  }
+  if (!text) return null
+  for (const m of command.matchAll(/foreach\s*\(\s*\$(\w+)/gi)) if (count(m[1]!.toLowerCase())) return null
+  const done = new Set<string>()
+  for (let round = 0; round < 40; round++) {
+    if (text.length > 20000) return null
+    text = psFold(text)
+    const next = psUnroll(text)
+    if (next !== null) { text = next; continue }
+    const ctx = psContext(text)
+    if (!ctx) return null
+    const set = [...text.matchAll(new RegExp(`(?:^|[;\\n])\\s*\\$(\\w+)\\s*=\\s*(@?\\(?\\s*(?:${LIT}|\\d+)(?:\\s*,\\s*(?:${LIT}|\\d+))*\\s*\\)?|(?:get-childitem|gci|ls|dir)\\s[^;|\\n$()]*)(?=\\s*(?:[;\\n]|$))`, 'gi'))]
+      .find((m) => ctx.kind[m.index!] === 'c' && ctx.depth[m.index!] === 0 && !done.has(m[1]!.toLowerCase()) && count(m[1]!.toLowerCase()) === 1)
+    if (!set) break
+    const name = set[1]!.toLowerCase()
+    done.add(name)
+    const end = set.index! + set[0].length
+    const rest: string = text.slice(end)
+    const list = psListOf(set[2]!)
+    const once = (rest.match(new RegExp(`\\$\\{?${name}\\b`, 'gi')) ?? []).length === 1
+    const put = list && (list.listed || list.values.length > 1)
+      ? once ? rest.replace(new RegExp(`(\\bin\\s+)\\$${name}(?=\\s*\\))|(get-content\\s+)\\$${name}(?=\\s*(?:[;|\\n]|$))`, 'i'), (_, a, b) => a ? a + set[2]! : b + list.values.map((v) => `'${v}'`).join(',')) : rest
+      : /^'/.test(set[2]!) ? psPut(rest, name, list!.values[0]!, false) : rest
+    if (put === null) return null
+    text = text.slice(0, end) + put
+  }
+  const ctx = psContext(text)
+  text = text.replace(new RegExp(`(?<=[\\s,]|^)((?:[\\w.:~-]+[\\\\/])*[\\w-]*)\\*([\\w-]*\\.${SOURCE})(?=$|[\\s,;|)])`, 'gi'), (all, a, b, i: number) => ctx?.kind[i] === 'c' ? a + 'x' + b : all)
+  const shown = new Set(sets.filter((x) => /^\d+$/.test(x.to.trim())).map((x) => x.name))
+  for (const { name } of sets) {
+    const at = psContext(text)
+    if (!at || count(name) !== 1) continue
+    const found = [...text.matchAll(new RegExp(`\\$${name}\\s*=(?=\\s*[@(\\s]*(?:(?:get-content|gc|cat|get-date)\\b|\\d+\\s*\\.\\.|\\[io\\.file\\]::readall))`, 'gi'))].filter((m) => at.kind[m.index!] === 'c')
+    const plain = found.every((m) => {
+      let end = m.index! + m[0].length
+      while (end < text!.length && !(at.kind[end] === 'c' && at.depth[end] === at.depth[m.index!] && /[;\n)}]/.test(text![end]!))) end++
+      const to = text!.slice(m.index! + m[0].length, end)
+      return !to.includes('&') && [...to.matchAll(/\$\{?([\w:]*)/g)].every((v) => v[1] === '_' || shown.has(v[1]!.toLowerCase()))
+    })
+    if (!found.length || !plain || !psOnlyShown(parseShell(text, 'powershell'), name)) continue
+    text = text.replace(new RegExp(`\\$${name}\\s*=(?!=)`, 'gi'), '$null =')
+    shown.add(name)
+  }
+  return text
+}
+
+function bashKnownForm(command: string): string | null {
+  if (command.length > 6000 || /[`\\]|<<|\b(?:read|readarray|mapfile|declare|typeset|local|export|readonly|getopts|eval|source|let|env|exec|alias|function|printf|trap|unset|IFS|HOME|PWD|cd|pushd|popd|chroot|su|sudo|ssh|docker)\b(?<!\$(?:HOME|PWD))(?<!\$\{(?:HOME|PWD))|\(\s*\)|(?:^|[\s;&|(])\.\s/.test(command)) return null
+  return command.replace(/\$(?:HOME\b|\{HOME\})/g, '/HOME').replace(/\$(?:PWD\b|\{PWD\})|\$\(pwd\)/g, '.')
+    .replace(/(\bfor\s+\w+\s+in\s+)(?:\{(\d+)\.\.(\d+)\}|\$\(seq\s+(\d+)\s+(\d+)\))(?=\s*;)/g, (all, head, a, z, b, y) => {
+      const [from, to] = [Number(a ?? b), Number(z ?? y)]
+      return to >= from && to - from < 32 ? head + Array.from({ length: to - from + 1 }, (_, i) => from + i).join(' ') : all
+    })
+}
+
+function allWritten(script: Script): boolean {
+  const open = (w: ShellWord | undefined) => !!w && (!!w.hasExpansion || w.value.includes('\u0000') || (!w.quoted && w.value.startsWith('$')))
+  return script.pipes.every((pipe) => pipe.every((s, i) => {
+    const program = psProgram(s.words[0]?.value ?? '')
+    const reads = s.callOp || /^(?:set|push)-location$/.test(program) || !!isScreenedReader('powershell', program)
+    const computed = s.words.some((w, k) => (k > 0 || s.callOp) && open(w)) || pipe.slice(0, i).some((p) => open(p.words[0]) || !p.words.length)
+    const paths = (s.psChains ?? []).filter((c) => c.receiverKind === 'type' && /\bio\./.test(c.receiver)).flatMap((c) => c.steps.flatMap((x) => x.args?.slice(0, 1) ?? []))
+    return !(reads && computed) && paths.every((x) => /^(?:'[^']*'|"[^"$`]*")$/.test(x.raw)) && s.groups.every((g) => allWritten(g.script))
+  }))
+}
+
+export function knownForm(command: string, shell: Shell): string | null {
+  const text = /replace|sub\(|suffix|split|join|format|\+|%|\[[^\]]*:|\bf["']/.test(command) ? command
+    : command.replace(new RegExp(`\\b(?:glob\\.)?glob\\('((?:[\\w-]+/)*)\\*(\\.${SOURCE})'\\)`, 'g'), "['$1x$2']")
+  if (/\bi?glob\(|listdir|scandir/.test(text)) return null
+  const known = shell === 'powershell' ? psKnownForm(text) : shell === 'bash' ? bashKnownForm(text) : null
+  return known === null || known === command || (shell === 'powershell' && !allWritten(parseShell(known, shell))) ? null : known
 }

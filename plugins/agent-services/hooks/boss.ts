@@ -196,7 +196,7 @@ footer { color: var(--muted); font-size: 13px; margin-top: 24px; }
 <div class="kpi"><span>People with figures</span><strong id="k2"></strong></div>
 <div class="kpi"><span>Seats used</span><strong id="k3"></strong></div>
 </div>
-<p class="note">These figures are estimates of AI cost savings, not a measure of anyone's work, time or performance. A saving is an estimate: what the same work would have cost without agent-services, with every subagent on a top-tier model (Opus). "No data yet" means we have no usage figures from that person for the week. It is not evidence that they did not use Claude Code or did not work: they may have chosen not to share their figures.</p>
+<p class="note">These figures are estimates of AI cost savings, not a measure of anyone's work, time or performance. A saving is an estimate: what the same work would have cost without agent-services, with every subagent on a top-tier model (Opus), or astra for GPT models. "No data yet" means we have no usage figures from that person for the week. It is not evidence that they did not use Claude Code or did not work: they may have chosen not to share their figures.</p>
 <section id="people">
 <h2>Saved by each person (est.)</h2>
 <div class="scroll">
@@ -226,7 +226,7 @@ footer { color: var(--muted); font-size: 13px; margin-top: 24px; }
 <section id="codex" hidden>
 <h2>Codex use, last week</h2>
 <div id="cx"></div>
-<p class="note">Company totals only, never per person, from the people who share their Codex usage. The cost is an estimate at list prices, not a bill; no saving is claimed for Codex.</p>
+<p class="note">Company totals only, never per person, from the people who share their Codex usage. The cost is an estimate at list prices, not a bill; savings of routed Codex subagents are part of the savings above.</p>
 </section>
 <section>
 <h2>Your company's settings</h2>
@@ -327,7 +327,7 @@ export async function forgetSummary(kv: KV): Promise<void> {
 
 export class BossBoard {
   private d: BossDeps
-  private fetching = false
+  private fetching: Promise<Obj | null> | null = null
 
   constructor(deps: BossDeps) {
     this.d = deps
@@ -382,14 +382,17 @@ export class BossBoard {
     }
   }
 
-  async summary(): Promise<Obj | null> {
+  summary(): Promise<Obj | null> {
+    return (this.fetching ??= this.fetchSummary().finally(() => { this.fetching = null }))
+  }
+
+  private async fetchSummary(): Promise<Obj | null> {
     const c = await safeGet(this.d.store, BOSS_CACHE_KEY)
     const now = this.d.now()
     const body = this.fresh(c, now)
     const fetched = body !== null && isObj(c) ? (c.fetched_at as number) : null
     const tried = isObj(c) && typeof c.tried_at === 'number' ? c.tried_at : null
-    if (this.fetching || (tried !== null && now - tried < BOSS_TTL_MS / 2)) return body
-    this.fetching = true
+    if (tried !== null && now - tried < BOSS_TTL_MS / 2) return body
     try {
       await safeSet(this.d.store, BOSS_CACHE_KEY, body === null ? { tried_at: now } : { tried_at: now, fetched_at: fetched, body })
       const r = await this.d.svc.call('GET', '/org/summary', undefined, { kind: 'daily', hook: 'background' })
@@ -404,8 +407,6 @@ export class BossBoard {
       return body
     } catch {
       return body
-    } finally {
-      this.fetching = false
     }
   }
 

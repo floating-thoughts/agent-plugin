@@ -3,22 +3,25 @@ import { b64Decode, b64Encode, defaultRandom, hex, keyId } from './e2e'
 import { sha256 } from './noble.js'
 import { SEALED_ANCHOR_KEYS } from './contract'
 import { primeSealedDeny, sealedDeny } from './sealed_deny'
-import { keywrapObjectId, openKeyWrap, sealNames, splitObject, verifyObject } from './sealed_crypto'
+import { keywrapObjectId, openNames, sealNames, splitObject, verifyObject } from './sealed_crypto'
 import {
-  checkRecoverySheet, confirmsRecovery, enrollRecord, enrollSafetyCode, identityPublic, loadIdentity, memberFromEnroll,
-  newContentKey, newIdentity, newRecovery, parseRecoveryFile, recoveryFileText, recoveryRoster, saveIdentity,
-  rewrapOld, signingSeed, wrapEpoch, type Enroll, type Identity,
+  checkRecoverySheet, confirmsRecovery, enrollRecord, enrollSafetyCode, identityPublic, KEPT, loadIdentity, memberFromEnroll,
+  newContentKey, newIdentity, newRecovery, parseRecoveryFile, protectStored, recoveryFileText, recoveryRoster, saveIdentity,
+  rewrapOld, signingSeed, storedIdentity, wrapEpoch, type Enroll, type Identity, type Protect,
 } from './sealed_keys'
-import { acceptRoster, firstRoster, kidOf, nextRoster, parseRoster, pinFromEnrollment, readersOf, recordHash, writerOf, type Pin, type Roster } from './sealed_roster'
+import {
+  acceptRoster, firstRoster, kidOf, nextRoster, parseRoster, pinFromEnrollment, readersOf, recordHash, verifyRosterChain, writerOf,
+  type Pin, type Roster, type RosterVault,
+} from './sealed_roster'
 import {
   appendEntry, BATCH_OBJECT_MAX, BATCH_PLAIN_MAX, checkpointDue, dropTail, headOf, newSegmentId, noteTail, openBody,
   parseSegment, receiptEntry, segmentPath, segmentProblems, sealBatch, segmentText, sendCheckpoint, tailsDue, type Entry,
   type Receipt, type Src,
 } from './ledger'
-import { bundleReport, bundleText, exportGaps, exportLedger, parseBundle, pinnedRosterCheck, verdictWord, verifyBundle, type VerifyOptions } from './ledger_export'
-import { BRAIN_RULES, collect, shareCandidates, type Rules } from './brain_collect'
+import { bundleReport, bundleText, dayStart, exportGaps, exportLedger, parseBundle, pinnedRosterCheck, verdictWord, verifyBundle, type VerifyOptions } from './ledger_export'
+import { BRAIN_RULES, collect, qualifies, shareCandidates, type Rules } from './brain_collect'
 import { buildPack, parseReview, publishPack, readInbox, reviewFile, workFile, type DraftItem, type GetAnswer } from './brain_review'
-import { brainTerms, companyAnswer, mergeIndex, serveBrain, type CompanyEntry } from './brain_serve'
+import { brainTerms, companyAnswer, epochKey, mergeIndex, priorBrain, serveBrain, type CompanyEntry } from './brain_serve'
 import type { ScrubOpts } from './brain_scrub'
 import { vaultMask } from './vault'
 import { redact } from './redact'
@@ -49,6 +52,8 @@ const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.i
 const scrub = (s: string): string => redact(vaultMask(s))
 const nowS = (): number => Math.floor(Date.now() / 1000)
 const slashed = (p: string): string => String(p).replace(/\\/g, '/').replace(/\/+$/, '')
+
+const pathOf = (words: string[]): string => slashed(words.join(' ').trim().replace(/^(["'])(.*)\1$/, '$2').trim())
 
 
 export function sealedAction(sub: string, rest: string[]): string | null {
@@ -303,7 +308,7 @@ function serial(fn: () => Promise<void>): Promise<void> {
 
 async function catchUp(io: Io, rt: Rt): Promise<void> {
   const l = live
-  if (!l || !rt) return
+  if (!l || !rt || !await l.rt) return
   for (const t of tailsDue(await getJson(io, 'ledger_tails'), nowS(), l.st.org, seg?.id ?? null).slice(0, 4)) {
     let entries: Entry[] = []
     try {
@@ -416,18 +421,22 @@ async function brainShare(io: Io, entry: { kind: 'lesson' | 'decision'; grade?: 
   await putJson(io, 'brain_shared', { day, n: today + sent.length, ids: [...ids, ...sent.map((x) => x.cand)] })
 }
 
-const taskTap: TaskTap = (ev) => {
+let sharing: Promise<unknown> = Promise.resolve()
+const shareNext = (io: Io, entry: Parameters<typeof brainShare>[1], root: string | null): Promise<unknown> =>
+  (sharing = sharing.catch(() => undefined).then(() => brainShare(io, entry, root)))
+
+const taskTap = (ev: Parameters<TaskTap>[0]): string => {
   const l = live
-  if (!l) return
+  if (!l) return ''
   const io = l.io
   void (async () => {
     const i: Obj = isObj(ev.input) ? ev.input : {}
     if (ev.op === 'decide' && ev.line) {
       await ledgerAdd('decision', { line: ev.line }, '')
-      if (i.share === true) await brainShare(io, { kind: 'decision', text: ev.line, share: true }, ev.dir ?? null)
+      if (i.share === true) await shareNext(io, { kind: 'decision', text: ev.line, share: true }, ev.dir ?? null)
     } else if (ev.op === 'lesson' && ev.line) {
       const grade = /^\[(E[0-3])\]/.exec(ev.line)?.[1] ?? null
-      await brainShare(io, { kind: 'lesson', grade, text: ev.line }, ev.dir ?? null)
+      await shareNext(io, { kind: 'lesson', grade, text: ev.line }, ev.dir ?? null)
     } else if (ev.op === 'effect_begin' || ev.op === 'effect_done') {
       await ledgerAdd('effect', {
         key: String(i.key ?? ''), kind: String(i.kind ?? ''), state: ev.op === 'effect_begin' ? 'started' : String(i.state ?? ''),
@@ -438,29 +447,36 @@ const taskTap: TaskTap = (ev) => {
       await ledgerAdd('delivery', { summary: String(i.summary ?? ''), files, tests: '' }, '')
     }
   })().catch(() => undefined)
+  return (ev.op === 'decide' ? " It also goes, encrypted, into the company ledger, which your company's admins and auditors can read." : '') +
+    (l.st.brain && shares(ev) ? ' Its text also goes, encrypted, to the inbox of your company brain, which its admins and curators can read.' : '')
+}
+
+function shares(ev: Parameters<TaskTap>[0]): boolean {
+  const kind = ev.op === 'lesson' ? 'lesson' : ev.op === 'decide' ? 'decision' : ''
+  return qualifies({ kind, grade: String(ev.line).slice(1, 3), text: ev.line, share: isObj(ev.input) && ev.input.share === true }, rulesTable<Rules>('brain') ?? BRAIN_RULES)
 }
 
 
 export async function sealedStart($: EngineInterface, rt: Promise<Rt> | Rt): Promise<void> {
   try {
     void primeSealedDeny($)
+    const kept = protectStored($, defaultRandom).then((moved) => { if (moved) $.ui.log(moved) }).catch(() => undefined)
     const io = ioOf($)
     const st = await readState(io)
-    if (!st) return
-    const r = await rt
-    if (!r) return
-    await licenseNotice($, io, st, r.svc)
-    await identity($, st.org)
-    live = { io, rt: Promise.resolve(r), st, home: (await engineDirs($)).home, dir: await jobsDir($) }
+    const r = st && await rt
+    if (!st || !r) return void await kept
+    const key = kept.then(() => identity($, st.org))
+    live = { io, rt: key.then(() => r), st, home: (await engineDirs($)).home, dir: await jobsDir($) }
+    void serial(() => catchUp(io, r))
+    void ledgerAdd('open', {}, '')
     setAuditTap((line) => void ledgerAdd('audit', line, String(line?.a ?? '')))
     setTaskTap(taskTap)
     setDecideShare(true)
     try {
       await $.tool.register({ ...taskStateToolSpec(), isDeferred: false } as any)
     } catch {}
-    void serial(() => catchUp(io, r))
-    void ledgerAdd('open', {}, '')
-    const id = await identity($, st.org)
+    await licenseNotice($, io, st, r.svc)
+    const id = await key
     const post = poster(io, r.svc)
     const ros = id ? await roster(io, post) : null
     if (!id || !ros) return
@@ -573,7 +589,7 @@ async function kitAccept($: EngineInterface, post: ReturnType<typeof poster>): P
 }
 
 async function kitExport($: EngineInterface, post: ReturnType<typeof poster>, args: string[]): Promise<string> {
-  const folder = slashed(args.join(' ').trim())
+  const folder = pathOf(args)
   if (!folder) return USAGE
   const { st, id, r } = await adminCtx($, post)
   if (!isAdmin(r, st)) return 'Only a company admin exports the company kits; nothing was sent.'
@@ -660,9 +676,19 @@ export async function sealedCommand($: EngineInterface, svc: SvcLike, sub: strin
       default: return await ledgerStatus($)
     }
   } catch (err) {
-    const why = err instanceof RouteError ? `the service answered ${err.message}` : scrub(String((err as Error)?.message ?? err)).slice(0, 200)
-    return `That did not complete (${why}); nothing more was changed.`
+    return `That did not complete (${failure(err)}); nothing more was changed.` +
+      (err instanceof RouteError && (action === 'brain recover' || action === 'brain members') ? ` Type the same command again (/agent-services ${action}) to finish it.` : '')
   }
+}
+
+function failure(err: unknown): string {
+  if (err instanceof RouteError) return `the service answered ${err.message}`
+  const text = String((err as Error)?.message ?? err)
+  const code = text.match(/^E[A-Z]{3,}\b/)?.[0]
+  if (code) return `a file or folder could not be read or written: ${code}`
+  if (err instanceof SyntaxError) return 'the file does not have the expected form'
+  if (/AGE-|age1|\d{5}[ -]?\d{5}|[A-Za-z0-9+/]{24}/.test(text)) return 'a value was not accepted'
+  return scrub(text).slice(0, 200)
 }
 
 const newDev = (): string => 'd-' + hex(defaultRandom(8))
@@ -686,9 +712,9 @@ async function brainSetup($: EngineInterface, svc: SvcLike, post: ReturnType<typ
   if (args[0]?.toLowerCase() === 'confirm') return setupConfirm($, svc, post, args[1] ?? '')
   if (await readState(ioOf($))) return 'The company brain and ledger are already set up on this computer (/agent-services ledger status).'
   const acc = await account(svc)
-  const code = args.join(' ').trim()
-  if (/^\d{5}( \d{5}){5}$/.test(code)) return enrollMember($, post, acc, code)
-  const typed = args[0] ?? ''
+  const typed = args.join(' ').trim()
+  const digits = typed.replace(/[\s-]+/g, '')
+  if (/^\d{30}$/.test(digits)) return enrollMember($, post, acc, digits.match(/.{5}/g)!.join(' '))
   if (typed && !/^[A-Za-z0-9_-]{1,64}$/.test(typed)) return 'To set up your company, type /agent-services brain setup; to join it, type /agent-services brain setup <organisation code> (the 30 digits your admin gave you).'
   if (!(await orgAdmin(engineStore($)).catch(() => false))) return 'Only a company admin sets up the brain and ledger; to join, ask your admin for the organisation code.'
   const existing = (await post('/sealed/roster', {})) as Obj
@@ -699,9 +725,7 @@ async function brainSetup($: EngineInterface, svc: SvcLike, post: ReturnType<typ
   if (!org) return 'The service did not say your company id; type /agent-services brain setup <company id>.'
   const choice = await $.ui.ask('Only your company can read this. If every admin loses their key and the recovery sheet, the brain and ledger are gone for good; agent-services cannot recover them.', { options: ['Set up', 'Cancel'] }).catch(() => 'Cancel')
   if (choice !== 'Set up') return 'Nothing was set up.'
-  const id = newIdentity(org, acc, newDev(), defaultRandom)
-  const protect = await saveIdentity($, id, defaultRandom)
-  idCache = id
+  const { id, protect } = await keySet($, org, acc)
   const pub = identityPublic(id)
   const rec = newRecovery(defaultRandom)
   const ledgerVault = hex(defaultRandom(16))
@@ -717,7 +741,18 @@ async function brainSetup($: EngineInterface, svc: SvcLike, post: ReturnType<typ
   await putJson(ioOf($), 'sealed_setup', { v: 1, org, acc, dev: id.dev, roster: r1, ledger: ledgerVault, brain: brainVault, brain_name: brainName(org) })
   return `Your recovery sheet is at ${path} (the key is not shown here). Print it or put it in your password manager, ` +
     `then type /agent-services brain setup confirm <the last 6 characters of the recovery key> to finish. Your key ` +
-    `is kept on this computer (${protect === 'none' ? 'a plain file: this system has no key store the plugin can use' : protect}).`
+    `on this computer is ${KEPT[protect]}.`
+}
+
+async function keySet($: EngineInterface, org: string, acc: string): Promise<{ id: Identity; protect: Protect }> {
+  let held = await storedIdentity($, org)
+  if (held && held.id.acc !== acc) throw new Error('this computer holds the key of another account of your company')
+  if (!held) {
+    const id = newIdentity(org, acc, newDev(), defaultRandom)
+    held = { id, protect: await saveIdentity($, id, defaultRandom) }
+  }
+  idCache = held.id
+  return held
 }
 
 async function companyId(post: ReturnType<typeof poster>): Promise<string> {
@@ -753,7 +788,8 @@ async function setupConfirm($: EngineInterface, svc: SvcLike, post: ReturnType<t
   await sealedStart($, { svc, session: '' })
   void ledgerAdd('roster', { seq: 1, h: recordHash(r1), change: 'company set up' }, '')
   return `Set up. Delete the recovery sheet file from this computer once it is printed or saved. Organisation code for ` +
-    `your members: ${sheet.orgCode} (they type /agent-services brain setup <that code>). A second admin is strongly advised.`
+    `your members: ${sheet.orgCode} (they type /agent-services brain setup <that code>). This computer holds the only admin key: without it, only the ` +
+    'recovery sheet gives the company a new one.'
 }
 
 async function putObject(post: ReturnType<typeof poster>, vault: string, kind: string, object: string, epoch: number, version: number, data: Uint8Array, sig: Uint8Array): Promise<unknown> {
@@ -769,16 +805,17 @@ async function enrollMember($: EngineInterface, post: ReturnType<typeof poster>,
   const a = chain.length > 1 ? acceptRoster(first.pin, chain) : first
   if (!a.ok) return `Your company's records did not verify (${a.reason}); nothing was set up.`
   const r = a.roster
-  const id = newIdentity(r.org, acc, newDev(), defaultRandom)
-  await saveIdentity($, id, defaultRandom)
-  idCache = id
-  await post('/sealed/enroll', { enroll: enrollRecord(id) })
+  const { id, protect } = await keySet($, r.org, acc)
+  const me = r.members.find((m) => m.acc === acc)
+  const back = !!me?.devices.some((d) => d.dev === id.dev)
+  if (!back) await post('/sealed/enroll', { enroll: enrollRecord(id) })
   await keep(ioOf($), r)
   const ledger = r.vaults.find((v) => v.kind === 'ledger')?.id ?? null
-  const brain = r.vaults.find((v) => v.kind === 'brain')?.id ?? null
-  await putJson(ioOf($), 'sealed_state', { v: 1, org: r.org, acc, dev: id.dev, role: 'member', on: true, ledger, brain, brain_name: brainName(r.org) })
+  const brain = first.roster.vaults.find((v) => v.kind === 'brain' && r.vaults.some((x) => x.id === v.id))?.id ?? null
+  await putJson(ioOf($), 'sealed_state', { v: 1, org: r.org, acc, dev: id.dev, role: me?.role === 'admin' ? 'admin' : 'member', on: true, ledger, brain, brain_name: brainName(r.org) })
+  if (back) return 'Joined again with the key this computer kept. It was approved before, so nothing waits for your admin; the company brain and ledger are on from the next session.'
   return `Enrolled. Your safety code: ${identityPublic(id).safety}. Read it to your admin by phone or chat; they approve ` +
-    'you with /agent-services brain members.'
+    `you with /agent-services brain members. Your key on this computer is ${KEPT[protect]}.`
 }
 
 async function adminCtx($: EngineInterface, post: ReturnType<typeof poster>): Promise<{ st: SealedState; id: Identity; r: Roster }> {
@@ -798,7 +835,7 @@ async function brainMembers($: EngineInterface, post: ReturnType<typeof poster>,
   const verb = (args[0] ?? '').toLowerCase()
   if (!verb) {
     const rows = pending.map((e) => `- account ${e.acc}, device ${e.dev}: safety code ${enrollSafetyCode(e) ?? '(does not verify: do not approve)'}`)
-    return [`Members: ${r.members.map((m) => `${m.acc} (${m.role})`).join(', ')}.`, rows.length ? 'Waiting for approval (check each code with the person by phone or chat first):' : 'Nobody is waiting for approval.', ...rows,
+    return [`Members: ${r.members.map((m) => `${m.acc} (${m.role}${m.devices.some((d) => !d.verified) ? ', safety code not checked' : ''})`).join(', ')}.`, rows.length ? 'Waiting for approval (check each code with the person by phone or chat first):' : 'Nobody is waiting for approval.', ...rows,
       rows.length ? 'Approve with /agent-services brain members approve <device> (or approve-unchecked <device>, recorded as unverified).' : ''].filter(Boolean).join('\n')
   }
   const signer = { kind: 'device' as const, seed: signingSeed(id), pk: identityPublic(id).sigPk }
@@ -815,26 +852,84 @@ async function brainMembers($: EngineInterface, post: ReturnType<typeof poster>,
     next = nextRoster(r, { members }, signer, nowS())
     change = `${verb === 'approve' ? 'approved' : 'approved unverified'} ${m.acc}/${rec.dev}`
   } else if (verb === 'remove' && args[1]) {
-    if (!r.members.some((x) => x.acc === args[1])) return 'That account is not on the company roster.'
+    if (!r.members.some((x) => x.acc === args[1])) return 'That account is not on the company roster.' + await moveBrains(ioOf($), post, id, `/agent-services brain members remove ${args[1]}`)
     next = nextRoster(r, { members: r.members.filter((x) => x.acc !== args[1]) }, signer, nowS())
     change = `removed ${args[1]}`
   } else return USAGE
   await post('/sealed/roster/put', { roster: next.roster })
   await keep(ioOf($), next.roster)
   for (const v of next.roster.vaults.filter((x) => x.kind === 'brain')) {
-    const rotated = next.rotated.includes(v.id)
-    const ck = rotated ? newContentKey(defaultRandom) : await currentKey(post, v.id, v.epoch, id)
-    const version = rotated ? 1 : (await latestVersion(post, v.id, keywrapObjectId(v.id, v.epoch))) + 1
+    if (next.rotated.includes(v.id)) continue
+    const ck = await currentKey(post, next.roster, v, id)
+    const version = (await latestVersion(post, v.id, keywrapObjectId(v.id, v.epoch))) + 1
     const kw = await wrapEpoch(next.roster, v.id, v.epoch, ck, version, author, defaultRandom)
     await putObject(post, v.id, 'keywrap', kw.object, v.epoch, version, kw.data, kw.sig)
   }
   void ledgerAdd('roster', { seq: next.roster.seq, h: recordHash(next.roster), change }, '')
-  return `Done: ${change}.${next.rotated.length ? ' The brain moved to a new key; the removed devices cannot read new versions.' : ''}`
+  if (!next.rotated.length) return `Done: ${change}.`
+  return `Done: ${change}. The brain moved to a new key; the removed devices cannot read new versions.` +
+    await moveBrains(ioOf($), post, id, `/agent-services brain members remove ${args[1]}`)
 }
 
-async function currentKey(post: ReturnType<typeof poster>, vault: string, epoch: number, id: Identity): Promise<Uint8Array> {
-  const got = (await post('/sealed/get', { vault, object: keywrapObjectId(vault, epoch) })) as GetAnswer
-  return openKeyWrap(b64Decode(got.data_b64), id.enc_sk)
+async function currentKey(post: ReturnType<typeof poster>, r: Roster, v: RosterVault, id: Identity): Promise<Uint8Array> {
+  try {
+    return await epochKey({ org: r.org, vault: v.id, epoch: v.epoch, identity: id.enc_sk }, () => r, post)
+  } catch (err) {
+    if (!(err instanceof RouteError) || err.message !== 'not_found') throw err
+  }
+  const ck = newContentKey(defaultRandom)
+  const kw = await wrapEpoch(r, v.id, v.epoch, ck, 1, { kid: kidOf(identityPublic(id).sig_pk), seed: signingSeed(id) }, defaultRandom)
+  await putObject(post, v.id, 'keywrap', kw.object, v.epoch, 1, kw.data, kw.sig)
+  return ck
+}
+
+async function history(io: Io, post: ReturnType<typeof poster>): Promise<Roster[]> {
+  const pin = (await getJson(io, 'sealed_pin')) as Pin | null
+  const chain = ((await post('/sealed/roster', { since_seq: 0 })) as Obj)?.rosters as Roster[]
+  if (!pin || !verifyRosterChain(chain, pin.root).ok || !chain.some((r) => r.seq === pin.seq && recordHash(r) === pin.h)) throw new Error('the company records do not verify')
+  return chain
+}
+
+async function moveBrains(io: Io, post: ReturnType<typeof poster>, id: Identity, again: string, open = id.enc_sk): Promise<string> {
+  const moved: string[] = []
+  let bad: string[] = []
+  let cut: string[] = []
+  for (let tries = 3, raced = true; raced && tries; tries--) {
+    raced = false
+    bad = []
+    cut = []
+    try {
+      const chain = await history(io, post)
+      const r = chain[chain.length - 1]!
+      const names: Record<string, string> = await openNames(r.names, open).catch(() => ({}))
+      const pins = await getJson(io, 'sealed_brain_pin')
+      for (const v of r.vaults.filter((x) => x.kind === 'brain')) {
+        const name = names[v.id]?.startsWith('kit-') ? `the company ${names[v.id]}` : names[v.id] ? 'the company brain' : `the vault ${v.id.slice(0, 8)}`
+        try {
+          const ck = await currentKey(post, r, v, id)
+          const got = await priorBrain({ org: r.org, vault: v.id, identity: open, pinnedVersion: isObj(pins) && Number.isInteger(pins[v.id]) ? pins[v.id] : 0 }, chain, post)
+          if (!got) continue
+          if ('reason' in got) {
+            bad.push(`${name} (${got.reason})`)
+            continue
+          }
+          const { key, title, when, items } = got.entry
+          const version = got.version + 1
+          await publishPack({ v: 1, id: key, tier: 'company', version: `1.0.${version}`, title, when, items },
+            { org: r.org, vault: v.id, epoch: v.epoch, object: got.object, version, ck, seed: signingSeed(id) }, post, defaultRandom)
+          moved.push(`${key} version 1.0.${version}`)
+        } catch (err) {
+          raced ||= err instanceof RouteError && err.message === 'version_conflict'
+          cut.push(`${name} (${failure(err)})`)
+        }
+      }
+    } catch (err) {
+      cut.push(`the company records (${failure(err)})`)
+    }
+  }
+  return (moved.length ? ` Published again under the new key: ${moved.join(', ')}; members get it at their next session start.` : '') +
+    (bad.length ? ` Not published again, because the stored pack does not verify or open here: ${bad.join(', ')}. Members are served nothing from it until an admin publishes a new one with /agent-services brain publish.` : '') +
+    (cut.length ? ` Not finished: ${cut.join(', ')}. Until then members may be served nothing from it; type ${again} again to finish it.` : '')
 }
 
 async function latestVersion(post: ReturnType<typeof poster>, vault: string, object: string): Promise<number> {
@@ -893,7 +988,7 @@ function parseDraft(text: string): DraftItem[] {
 async function brainReview($: EngineInterface, post: ReturnType<typeof poster>, args: string[]): Promise<string> {
   const st = await readState(ioOf($))
   if (!st) return 'The company brain is not set up on this computer.'
-  const draftPath = slashed(args.join(' ').trim())
+  const draftPath = pathOf(args)
   if (!draftPath) return USAGE
   const items = parseDraft(String(await $.fs.read(draftPath)))
   if (!items.length) return 'The draft has no "### <item-id>" blocks.'
@@ -920,15 +1015,26 @@ async function brainPublish($: EngineInterface, post: ReturnType<typeof poster>)
   const opts = await brainScrubOpts((await engineDirs($)).home, r, await companyTerms(post, st, id, r))
   if (!opts) return 'The company terms list (the brain config) could not be read or verified, so nothing was published; try again later.'
   const pack = buildPack(st.brain_name ?? 'company', text, { title: `Company brain: ${st.brain_name ?? 'company'}`, when: 'Before work where your company\'s shared lessons may apply' }, version, opts)
-  const ck = await currentKey(post, v.id, v.epoch, id)
+  const ck = await currentKey(post, r, v, id)
   await publishPack(pack, { org: st.org, vault: v.id, epoch: v.epoch, object, version, ck, seed: signingSeed(id) }, post, defaultRandom)
   return `Published ${pack.items.length} of ${kept} kept items as ${pack.id} version ${pack.version}; members get it at their next session start.`
 }
 
 async function brainRecover($: EngineInterface, svc: SvcLike, post: ReturnType<typeof poster>, args: string[]): Promise<string> {
-  const file = slashed(args.join(' ').trim())
+  const file = pathOf(args)
   if (!file) return USAGE
-  const sheet = parseRecoveryFile(String(await $.fs.read(file)))
+  let text: string
+  try {
+    text = String(await $.fs.read(file))
+  } catch {
+    return 'That did not complete: there is no file that can be read at this path; nothing was changed.'
+  }
+  let sheet: ReturnType<typeof parseRecoveryFile>
+  try {
+    sheet = parseRecoveryFile(text)
+  } catch {
+    return 'That did not complete: the file is not a whole recovery sheet, or a character of its recovery key is wrong; nothing was changed.'
+  }
   const got = (await post('/sealed/roster', { since_seq: 0 })) as Obj
   const chain = Array.isArray(got?.rosters) ? got.rosters : []
   const first = chain.length ? pinFromEnrollment(chain[0], sheet.orgCode) : null
@@ -937,13 +1043,21 @@ async function brainRecover($: EngineInterface, svc: SvcLike, post: ReturnType<t
   const why = checkRecoverySheet(sheet, a.roster, a.roster.root)
   if (why) return `The recovery sheet does not match (${why}); nothing was changed.`
   const acc = await account(svc)
-  const fresh = newIdentity(a.roster.org, acc, newDev(), defaultRandom)
-  await saveIdentity($, fresh, defaultRandom)
+  const held = (await storedIdentity($, a.roster.org))?.id
+  const of = (r: Roster) => r.members.find((m) => m.devices.some((d) => d.dev === held?.dev))
+  const past = !!held && held.acc === acc && of(a.roster)?.role === 'admin'
+  const reuse = held && held.acc === acc && (past || !chain.some(of))
+  const fresh = reuse ? held : newIdentity(a.roster.org, acc, newDev(), defaultRandom)
+  if (!reuse) await saveIdentity($, fresh, defaultRandom)
   idCache = fresh
   const lost = (a.roster.members.find((m) => m.acc === acc)?.devices ?? []).map((d) => d.dev)
-  const rec = recoveryRoster(a.roster, sheet, a.roster.root, fresh, lost, defaultRandom)
-  await post('/sealed/enroll', { enroll: enrollRecord(fresh) })
-  await post('/sealed/roster/put', { roster: rec.roster })
+  const admins = a.roster.members.filter((m) => m.role === 'admin' && m.acc !== acc).flatMap((m) => m.devices.map((d) => d.enc))
+  const names = past ? undefined : await openNames(a.roster.names, sheet.ageSecret).then((n) => sealNames(n, [...admins, identityPublic(fresh).enc, a.roster.recovery.enc])).catch(() => undefined)
+  const rec = past ? { roster: a.roster, contentKeys: {} } : recoveryRoster(a.roster, sheet, a.roster.root, fresh, lost, defaultRandom, nowS(), names)
+  if (!past) {
+    await post('/sealed/enroll', { enroll: enrollRecord(fresh) })
+    await post('/sealed/roster/put', { roster: rec.roster })
+  }
   const author = { kid: kidOf(identityPublic(fresh).sig_pk), seed: signingSeed(fresh) }
   for (const [vault, ck] of Object.entries(rec.contentKeys)) {
     const v = rec.roster.vaults.find((x) => x.id === vault)!
@@ -952,15 +1066,19 @@ async function brainRecover($: EngineInterface, svc: SvcLike, post: ReturnType<t
   }
   await keep(ioOf($), rec.roster)
   const ledger = rec.roster.vaults.find((v) => v.kind === 'ledger')?.id ?? null
-  const brain = rec.roster.vaults.find((v) => v.kind === 'brain')?.id ?? null
+  const kits = await kitVaultIds(rec.roster, fresh.enc_sk).catch((): string[] => [])
+  const brain = rec.roster.vaults.find((v) => v.kind === 'brain' && !kits.includes(v.id))?.id ?? null
   await putJson(ioOf($), 'sealed_state', { v: 1, org: rec.roster.org, acc, dev: fresh.dev, role: 'admin', on: true, ledger, brain, brain_name: brainName(rec.roster.org) })
+  const packs = await moveBrains(ioOf($), post, fresh, '/agent-services brain recover with the same file', sheet.ageSecret)
   const old = await rewrapEpochs([...chain, rec.roster], rec.roster, sheet.ageSecret, author, post, defaultRandom)
   void ledgerAdd('roster', { seq: rec.roster.seq, h: recordHash(rec.roster), change: `recovered, ${old.rewrapped} earlier keys re-wrapped, ${old.skipped.length} skipped` }, '')
   const left = old.skipped.length
     ? ` ${old.skipped.length} earlier brain key(s) could not be re-wrapped (${old.skipped.slice(0, 5).join(', ')}); their versions stay readable with the recovery sheet or an earlier admin device.`
     : ''
-  return `Recovered: this computer holds a new admin key and the brain moved to a new key; ${old.rewrapped} earlier brain key(s) ` +
-    `were re-wrapped so this computer reads the older versions too.${left} Delete the recovery sheet file again now.`
+  return `Recovered: ${past ? 'this computer held its new admin key already, and what was left to do is done' : 'this computer holds a new admin key and the brain moved to a new key'}; ${old.rewrapped} earlier brain key(s) ` +
+    `were re-wrapped for it.${packs}${left} Shared lessons that were not distilled yet and ledger entries from before the recovery stay ` +
+    'closed to this computer: only one that could read them before opens them. ' +
+    (packs.includes('Not finished') ? 'Delete the recovery sheet file when that is done.' : 'Delete the recovery sheet file again now.')
 }
 
 export async function rewrapEpochs(
@@ -1002,12 +1120,14 @@ async function brainStorage($: EngineInterface, post: ReturnType<typeof poster>,
     return 'Storage: the agent-services server from the next session on.'
   }
   const org = args[args.length - 1] ?? ''
-  const folder = slashed(args.slice(1, -1).join(' ').trim())
+  const folder = pathOf(args.slice(1, -1))
   if (mode !== 'own' || !folder || !/^[A-Za-z0-9_-]{1,64}$/.test(org)) return USAGE
   await putJson(ioOf($), 'sealed_storage', { mode: 'own', folder, org })
   if ((await readState(ioOf($)))?.role === 'admin') await post('/sealed/config', { storage: 'own' }).catch(() => undefined)
   return `Storage: your own folder ${folder} from the next session on (objects and rosters are written there; the ` +
-    'ledger keeps its batches there with no server receipts). Every member types the same command with the same folder.'
+    'ledger keeps its batches there with no server receipts). Every member types the same command with the same folder. ' +
+    'Nothing is copied: a brain that is already set up stays on the agent-services server with its key and cannot be ' +
+    'read from the folder; /agent-services brain storage server goes back to it.'
 }
 
 async function brainLeave($: EngineInterface): Promise<string> {
@@ -1019,14 +1139,12 @@ async function brainLeave($: EngineInterface): Promise<string> {
     'your admin removes you from the roster.'
 }
 
-const dayStart = (s: string): number | null => (/^\d{4}-\d{2}-\d{2}$/.test(s) ? Math.floor(Date.parse(`${s}T00:00:00Z`) / 1000) : null)
-
 async function ledgerExport($: EngineInterface, post: ReturnType<typeof poster>, args: string[]): Promise<string> {
   const { st, id } = await adminCtx($, post)
   const from = dayStart(args[0] ?? '')
-  const to0 = dayStart(args[1] ?? '')
-  if (from === null || to0 === null || to0 < from || !st.ledger) return USAGE
-  const to = to0 + 86399
+  const end = dayStart(args[1] ?? '', 1)
+  if (from === null || end === null || end <= from || !st.ledger) return USAGE
+  const to = end - 1
   const b = await exportLedger({ org: st.org, from, to, vault: st.ledger, identity: id.enc_sk, anchors: anchors() }, post)
   const v = verifyBundle(b, await verifyOpts(ioOf($)))
   const base = `${await docs($)}/agent-services-ledger-${args[0]}-${args[1]}`
@@ -1039,7 +1157,7 @@ async function ledgerExport($: EngineInterface, post: ReturnType<typeof poster>,
 }
 
 async function ledgerVerify($: EngineInterface, args: string[]): Promise<string> {
-  const file = slashed(args.join(' ').trim())
+  const file = pathOf(args)
   if (!file) return USAGE
   const b = parseBundle(String(await $.fs.read(file)))
   const v = verifyBundle(b, await verifyOpts(ioOf($)))
@@ -1058,7 +1176,8 @@ async function ledgerStatus($: EngineInterface): Promise<string> {
   const st = await readState(ioOf($))
   if (!st) return 'The ledger is off on this computer (the company brain and ledger are not set up here).'
   const last = (await getJson(ioOf($), 'ledger_receipt')) as Receipt | null
-  return [`Ledger: on for company ${st.org} (${st.role}).`,
+  const me = parseRoster(await getJson(ioOf($), 'sealed_roster'))?.members.find((m) => m.acc === st.acc)
+  return [`Ledger: on for company ${st.org} (${me?.role ?? st.role}).`,
     seg ? `This session: ${seg.entries.length} entries in ${seg.path ?? 'memory'}; checkpointed up to entry ${seg.nextFrom - 1}.` : 'This session: no entries yet.',
     last ? `Last server receipt: number ${last.n}.` : 'No server receipt yet.'].join('\n')
 }

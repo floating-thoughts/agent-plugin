@@ -159,6 +159,7 @@ export const GATE_NOTICES: Record<string, string> = {
     "agent-services can't verify its server: an answer claiming to come from the server was not signed by the server's key (a " +
     'proxy or a fake server may be in the way); nothing it said was used. It tries again in a few minutes.',
 }
+const SIGN_IN_AGAIN = ['login_expired', 'auth_required', 'session_replaced', 'claude_account_mismatch']
 export const NOTICE_TEXT: Record<string, string> = {
   login_expired: 'Your agent-services sign-in expired; sign in again with /agent-services login.',
   auth_required: 'Your agent-services sign-in ended; sign in again with /agent-services login.',
@@ -208,6 +209,7 @@ export type Deps = {
   onSignedOut?: () => void
   config?: ClientConfig
   shellVersion?: string
+  installedVersion?: string
   harness?: string
   durable?: DurableDir | null
 }
@@ -288,6 +290,7 @@ export class Svc {
       claudeHash: deps.claudeHash ?? (async () => ''),
       onSignedOut: deps.onSignedOut ?? (() => undefined),
       shellVersion: deps.shellVersion ?? 'dev',
+      installedVersion: deps.installedVersion ?? deps.shellVersion ?? 'dev',
       harness: deps.harness ?? 'claude-code',
       file: deps.durable ? deviceFileOf(deps.durable) : null,
     }
@@ -332,7 +335,7 @@ export class Svc {
       hook,
       session: this.session.slice(0, 64),
       ...(o.route ? { route: o.route.slice(0, 120) } : {}),
-      version: String(this.d.shellVersion).slice(0, 40),
+      version: String(this.d.installedVersion).slice(0, 40),
       ...(cause === 'http_401'
         ? { claude: this.claudeBadSince !== null ? ('unreadable' as const) : this.claudeSent ? ('present' as const) : ('empty' as const) }
         : {}),
@@ -1378,6 +1381,7 @@ export class Svc {
       const b = res.body
       this.signInGeneration++
       if (!(await safeSet(this.kv, KEYS.token, token))) return R(false, { error: 'store_unavailable' })
+      this.notes = this.notes.filter((n) => !SIGN_IN_AGAIN.includes(n.code))
       await safeSet(this.kv, KEYS.endpoint, this.cfg.binding)
       for (const k of await tokenNextKeys(this.kv)) await safeDelete(this.kv, k)
       for (const k of [KEYS.tokenPrev, KEYS.rotatedAt, KEYS.block, KEYS.loginPending]) await safeDelete(this.kv, k)

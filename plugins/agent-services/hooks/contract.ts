@@ -5,7 +5,7 @@ export type ToolSpec = {
   input_schema: Record<string, unknown>
 }
 
-export const CONTRACT_SHA256 = "f5ef349b028be8d043f95d18e83eded6c39c85f89a046c4acb299aafef7d3943"
+export const CONTRACT_SHA256 = "7b92f0a27b3dca0ba3d57866ea2b8e07daf56001aed9c3d137fb120d6498f19b"
 
 export const API = "svc/1" as const
 export const PREFIX = "/svc/v1" as const
@@ -56,6 +56,8 @@ export const CONTRACT = {
 "SessionTag":{"type":"string","pattern":"^[a-z]{2,8}-[0-9a-f]{16,32}$","maxLength":41},
 "Version":{"type":"string","pattern":"^\\d+\\.\\d+\\.\\d+([-+][0-9A-Za-z.-]+)?$","maxLength":40},
 "ServedRole":{"enum":["control","auto","plugin"]},
+"DeviceServedRole":{"enum":["control","auto","plugin","codex"]},
+"RouterModel":{"anyOf":[{"enum":["haiku","opus","sonnet","fable"]},{"type":"string","pattern":"^gpt-[0-9][a-z0-9.-]*$","maxLength":64}]},
 "ServedPhase":{"enum":["plan","implement","test","review","deliver","checkpoint"]},
 "ServedEvent":{"enum":["resume","module_start","ui","index_request","delivery"]},
 "OrgSummary":{
@@ -200,8 +202,8 @@ export const CONTRACT = {
 {
 "method":"POST",
 "path":"/served/fetch",
-"request":{"type":"object","properties":{"session_ref":{"$ref":"#/definitions/SessionRef"},"role":{"$ref":"#/definitions/ServedRole"},"phase":{"$ref":"#/definitions/ServedPhase"},"pinned_version":{"anyOf":[{"$ref":"#/definitions/Version"},{"type":"null"}]},"channel":{"enum":["stable","beta"]},"state":{"type":"object","properties":{"exists":{"type":"boolean"},"running":{"type":"boolean"},"goal":{"type":"boolean"},"plan_steps":{"type":"integer","minimum":0,"maximum":1000},"level":{"enum":["on","suggest"]}},"required":["exists","running","goal","plan_steps","level"],"additionalProperties":false},"jit":{"type":"boolean"},"event":{"$ref":"#/definitions/ServedEvent"}},"required":["session_ref","role","phase","pinned_version","channel"],"additionalProperties":false},
-"responses":{"200":{"type":"object","properties":{"role":{"$ref":"#/definitions/ServedRole"},"phase":{"$ref":"#/definitions/ServedPhase"},"version":{"$ref":"#/definitions/Version"},"channel":{"enum":["stable","beta"]},"pinned":{"type":"boolean"},"catalog":{"type":"string","maxLength":200},"items":{"type":"array","maxItems":1000,"items":{"type":"object","properties":{"id":{"type":"string","pattern":"^[a-z0-9][a-z0-9-]{0,39}$","maxLength":40},"text":{"type":"string","minLength":1,"maxLength":20000},"sha256":{"$ref":"#/definitions/Sha256"}},"required":["id","text","sha256"],"additionalProperties":false}},"gate":{"type":"object","properties":{"hold":{"type":"boolean"},"reason":{"type":"string","maxLength":4000,"x-served":true},"small_edit_lines":{"type":"integer","minimum":0,"maximum":1000}},"required":["hold","reason"],"additionalProperties":false}},"required":["role","phase","version","channel","pinned","catalog","items"],"additionalProperties":false}},
+"request":{"type":"object","properties":{"session_ref":{"$ref":"#/definitions/SessionRef"},"role":{"$ref":"#/definitions/DeviceServedRole"},"phase":{"$ref":"#/definitions/ServedPhase"},"pinned_version":{"anyOf":[{"$ref":"#/definitions/Version"},{"type":"null"}]},"channel":{"enum":["stable","beta"]},"state":{"type":"object","properties":{"exists":{"type":"boolean"},"running":{"type":"boolean"},"goal":{"type":"boolean"},"plan_steps":{"type":"integer","minimum":0,"maximum":1000},"level":{"enum":["on","suggest"]}},"required":["exists","running","goal","plan_steps","level"],"additionalProperties":false},"jit":{"type":"boolean"},"event":{"$ref":"#/definitions/ServedEvent"}},"required":["session_ref","role","phase","pinned_version","channel"],"additionalProperties":false},
+"responses":{"200":{"type":"object","properties":{"role":{"$ref":"#/definitions/DeviceServedRole"},"phase":{"$ref":"#/definitions/ServedPhase"},"version":{"$ref":"#/definitions/Version"},"channel":{"enum":["stable","beta"]},"pinned":{"type":"boolean"},"catalog":{"type":"string","maxLength":200},"items":{"type":"array","maxItems":1000,"items":{"type":"object","properties":{"id":{"type":"string","pattern":"^[a-z0-9][a-z0-9-]{0,39}$","maxLength":40},"text":{"type":"string","minLength":1,"maxLength":20000},"sha256":{"$ref":"#/definitions/Sha256"}},"required":["id","text","sha256"],"additionalProperties":false}},"gate":{"type":"object","properties":{"hold":{"type":"boolean"},"reason":{"type":"string","maxLength":4000,"x-served":true},"small_edit_lines":{"type":"integer","minimum":0,"maximum":1000}},"required":["hold","reason"],"additionalProperties":false}},"required":["role","phase","version","channel","pinned","catalog","items"],"additionalProperties":false}},
 "x-inventory":{"service":"updates"}
 },
 {
@@ -228,7 +230,7 @@ export const CONTRACT = {
 {
 "method":"POST",
 "path":"/served/session",
-"request":{"type":"object","properties":{"session_ref":{"$ref":"#/definitions/SessionRef"},"role":{"$ref":"#/definitions/ServedRole"}},"required":["session_ref","role"],"additionalProperties":false},
+"request":{"type":"object","properties":{"session_ref":{"$ref":"#/definitions/SessionRef"},"role":{"$ref":"#/definitions/DeviceServedRole"}},"required":["session_ref","role"],"additionalProperties":false},
 "responses":{"200":{"type":"object","properties":{"session_ref":{"$ref":"#/definitions/SessionRef"},"watermark":{"$ref":"#/definitions/SessionMark"},"canaries":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"$ref":"#/definitions/SessionTag"}},"fp":{"type":"object","properties":{"key":{"$ref":"#/definitions/Sha256"},"shingle":{"type":"integer","minimum":4,"maximum":64},"window":{"type":"integer","minimum":1,"maximum":32}},"required":["key","shingle","window"],"additionalProperties":false},"thresholds":{"type":"object","properties":{"run":{"type":"integer","minimum":1,"maximum":1000},"share":{"type":"number","minimum":0.01,"maximum":1}},"required":["run","share"],"additionalProperties":false}},"required":["session_ref","watermark","canaries","fp","thresholds"],"additionalProperties":false}},
 "x-response-secret":["watermark","canaries","fp","thresholds"],
 "x-inventory":{"service":"updates"}
@@ -320,16 +322,16 @@ export const CONTRACT = {
 "plan_done":{"type":"boolean"},
 "prior_failures":{"type":"integer","minimum":0,"maximum":1000},
 "strict":{"type":"boolean"},
-"allowed":{"type":"object","properties":{"models":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"enum":["fable","opus","sonnet","haiku"]}},"efforts":{"type":"array","minItems":1,"maxItems":5,"uniqueItems":true,"items":{"enum":["low","medium","high","xhigh","max"]}},"top":{"type":"object","properties":{"model":{"enum":["fable","opus","sonnet","haiku"]},"effort":{"enum":["low","medium","high","xhigh","max"]}},"required":["model","effort"],"additionalProperties":false}},"required":["models","efforts"],"additionalProperties":false},
+"allowed":{"type":"object","properties":{"models":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"$ref":"#/definitions/RouterModel"}},"efforts":{"type":"array","minItems":1,"maxItems":5,"uniqueItems":true,"items":{"enum":["low","medium","high","xhigh","max"]}},"top":{"type":"object","properties":{"model":{"$ref":"#/definitions/RouterModel"},"effort":{"enum":["low","medium","high","xhigh","max"]}},"required":["model","effort"],"additionalProperties":false}},"required":["models","efforts"],"additionalProperties":false},
 "explain":{"type":"boolean"},
-"user_pick":{"type":"object","properties":{"model":{"enum":["fable","opus","sonnet","haiku"]},"effort":{"enum":["low","medium","high","xhigh","max"]},"words":{"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"string","pattern":"^[a-z-]{1,32}$","maxLength":32}}},"additionalProperties":false},
+"user_pick":{"type":"object","properties":{"model":{"$ref":"#/definitions/RouterModel"},"effort":{"enum":["low","medium","high","xhigh","max"]},"words":{"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"string","pattern":"^[a-z-]{1,32}$","maxLength":32}}},"additionalProperties":false},
 "want_table":{"type":"boolean"},
 "scope":{"type":"object","properties":{"kind":{"enum":["code","oneoff_fix","ops_content","script","other"]},"in_git":{"type":"boolean"},"requirements_clear":{"type":"boolean"},"testable":{"type":"boolean"},"files_expected":{"type":"integer","minimum":0,"maximum":100000},"sessions_expected":{"type":"integer","minimum":0,"maximum":1000},"modules_expected":{"type":"integer","minimum":0,"maximum":1000},"unfamiliar_codebase":{"type":"boolean"}},"additionalProperties":false}
 },
 "required":["session_ref","type_word","subagent_type","requested_model","requested_effort","harness","desc_len","dispatch_no","project_hash"],
 "additionalProperties":false
 },
-"responses":{"200":{"type":"object","properties":{"decision":{"enum":["route","pass","deny"]},"model":{"anyOf":[{"enum":["haiku","opus","sonnet","fable"]},{"type":"null"}]},"effort":{"anyOf":[{"enum":["low","medium","high","xhigh","max"]},{"type":"null"}]},"reason":{"enum":["r1","r2","r3","r4","r5","r6","r7"]},"hint":{"anyOf":[{"type":"string","maxLength":2000},{"type":"null"}]},"brief_rule":{"type":"string","maxLength":2000,"x-served":true},"brief_forward":{"type":"string","maxLength":500,"x-served":true},"note":{"type":"string","maxLength":400,"x-served":true},"table":{"type":"string","maxLength":2000,"x-served":true}},"required":["decision","model","effort","reason","hint","brief_rule","brief_forward"],"additionalProperties":false}},
+"responses":{"200":{"type":"object","properties":{"decision":{"enum":["route","pass","deny"]},"model":{"anyOf":[{"$ref":"#/definitions/RouterModel"},{"type":"null"}]},"effort":{"anyOf":[{"enum":["low","medium","high","xhigh","max"]},{"type":"null"}]},"reason":{"enum":["r1","r2","r3","r4","r5","r6","r7"]},"hint":{"anyOf":[{"type":"string","maxLength":2000},{"type":"null"}]},"brief_rule":{"type":"string","maxLength":2000,"x-served":true},"brief_forward":{"type":"string","maxLength":500,"x-served":true},"note":{"type":"string","maxLength":400,"x-served":true},"table":{"type":"string","maxLength":2000,"x-served":true}},"required":["decision","model","effort","reason","hint","brief_rule","brief_forward"],"additionalProperties":false}},
 "x-inventory":{"service":"router"}
 },
 {"method":"POST","path":"/push/start","request":{"type":"object","properties":{"session":{"$ref":"#/definitions/GoalPushSession"},"project":{"$ref":"#/definitions/GoalPushPath"},"goal":{"type":"string","minLength":1,"maxLength":1000},"done_criteria":{"type":"string","minLength":1,"maxLength":1000}},"required":["session","project","goal","done_criteria"],"additionalProperties":false},"responses":{"200":{"$ref":"#/definitions/GoalPushStatus"}},"x-inventory":{"service":"goal_push"}},

@@ -2,6 +2,7 @@ import type { EngineInterface } from 'claude-code'
 import { judgeCompacted, judgeGate, judgeTakeEarly } from './checkpoint_judge'
 import type { JudgeFacts } from './checkpoint_judge'
 import { sha256Hex } from './e2e'
+import { runsIn } from './core'
 import { checkpointToolName } from './flow_state'
 import { NOTE_LABEL, SUGGESTION_PREFIX } from './review'
 import { servedInt, servedText } from './workflow_table'
@@ -9,6 +10,13 @@ import { equivalentOf } from './task_state'
 import { loadTaskState } from './task_state_io'
 
 let userCheckpoint = false
+let unavailable = false
+export function nudgeOff(): void {
+  unavailable = true
+}
+export const nudgeIsOff = (): boolean => unavailable || declined
+const USER_NO = /\bno (?:more )?checkpoints?(?=\s*(?:[:.,!;]|$|please|now|here|in this))|\b(?:do not|don'?t|never|stop) (?:want|need|make|mark|suggest(?:ing)?|offer(?:ing)?)(?: \w+){0,3} checkpoints?\b/i
+let declined = false
 
 type Obj = Record<string, any>
 type State = {
@@ -53,6 +61,7 @@ export function spanWhy(prompts: number, minutes: number): string | null {
 export function nudgeResetForTest(now = 0): void {
   st = fresh(now)
   loaded = true
+  declined = false
   sessionKey = null
 }
 
@@ -86,6 +95,12 @@ export function nudgePrompt(): void {
   st.prompts += 1
 }
 
+export function nudgeDeclined(text: unknown): void {
+  if (typeof text !== 'string' || !USER_NO.test(text)) return
+  nudgeAnswered()
+  declined = true
+}
+
 export function nudgeTurnEnd(now: number, contextTokens: number | null): void {
   st.turns += 1
   const ignoreTurns = servedInt('checkpoint', 'ignore_turns')
@@ -112,7 +127,7 @@ export function nudgeTurnEnd(now: number, contextTokens: number | null): void {
 }
 
 export function nudgeJudgeFacts(contextTokens: number | null): JudgeFacts {
-  if (userCheckpoint) return { pending: false, early: false, off: true }
+  if (userCheckpoint || nudgeIsOff()) return { pending: false, early: false, off: true }
   const min = servedInt('checkpoint', 'min_tokens', 0)
   const big = min !== null && contextTokens !== null && contextTokens >= min
   const idle = st.note === null && st.shown === null && !st.holdDue && !st.spanUsed
@@ -124,7 +139,7 @@ export function nudgeUserCheckpointForTest(on: boolean): void {
 }
 
 export function nudgeNotes(): string[] {
-  if (userCheckpoint) return []
+  if (userCheckpoint || nudgeIsOff() || runsIn.harness !== 'claude-code') return []
   if (st.note === null && st.shown === null && !st.holdDue && !st.spanUsed && judgeTakeEarly()) {
     const why = servedText('checkpoint', 'why_milestone')
     const note = why ? servedText('checkpoint', 'span_note', { tool: tool(), why }) : null
@@ -150,7 +165,7 @@ export function nudgeStop(lastMessage: unknown, now: number): string | null {
     spanOver(now)
     return null
   }
-  if (!st.holdDue || userCheckpoint) return null
+  if (!st.holdDue || userCheckpoint || nudgeIsOff() || runsIn.harness !== 'claude-code') return null
   const text = servedText('checkpoint', 'hold', { tool: tool(), why: st.why, count: st.ignored, skip: NUDGE_SKIP })
   beforeHold = { ...st }
   st.holdDue = false

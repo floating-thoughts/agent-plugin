@@ -6,7 +6,7 @@ the request log on this computer: each request as sent, with its answer (the las
 ## In short
 
 - agent-services is a paid service and needs a sign-in. Signed out, or when the sign-in fails, the plugin sends
-  nothing (except a sign-in you start), holds no edit, changes no subagent, gives the model no notes and loads only
+  nothing to our service (except a sign-in you start; the check of your own MCP servers still runs, section 1), holds no edit, changes no subagent, gives the model no notes and loads only
   the setup, undo and override tools (the backups before deletes stay on, section 4); a sign-in hint shows; Claude
   Code works as usual.
 - Signed in, it sends small, fixed-format requests: counts, flags, ids and hashes, never your prompts, code, file
@@ -62,7 +62,7 @@ token is sent with your email address again.
 | After each turn of the main agent | counters only: context use, turns, tool calls, finished todos and plan steps, commits, minutes, the per-session id; except at methods level `off`, also that turn's non-zero counts (reads, searches, web calls, the longest read run, the largest result sizes, refused calls, the count of its most repeated failure, plan steps ready to start together, subagents dispatched, the longest foreground call in seconds, which advice cases came earlier). No tool name, input, output, path or text |
 | The first foreground Bash or PowerShell call with a given command head (main agent, not at methods level `off`), once per head and session | the per-session id and the program's name, only if it is on the plugin's public list of common developer commands |
 | Session start, after `/clear` or a compaction, and when a project's `agent-state.md` turns `phase: running` (methods level `suggest`; at `on` once per phase at session start) | the per-session id, the role `auto`, the work phase, the version pinned, the channel and the flag `jit`, to fetch the working methods |
-| A just-in-time moment of the main agent (a resumed session, a new module, the first edit of a UI file, delivery), once per moment and session, not at methods level `off` | the per-session id, the role, a phase, the version, the channel and the event name |
+| A just-in-time moment of the main agent (a resumed session, a new module, the first edit of a UI file, delivery) or a request for a user interface, once per moment and session, not at methods level `off` | the per-session id, the role, a phase, the version, the channel and the event name |
 | The first prompt of a session (again after `/clear` or a compaction), and each `toolbox` tool call | the per-session id, the pack key and, for one pack, a topic name |
 | A `toolbox` tool call with `files` true, for a pack that has files | the per-session id, the pack key and the pack version, to download its files |
 | A file change of the main agent, or a prompt at methods level `suggest`, when these facts changed this session | about the project's `agent-state.md` only: whether it exists, says `phase: running` and has a goal, its number of plan steps, and the methods level; never its text or path |
@@ -93,12 +93,12 @@ too), which contact the plugin marketplace. Automatic updates, only if you turne
 `claude plugin update` against the same marketplace at most once a day. Your savings page (a company admin's board)
 is published to your own claude.ai account with Claude Code's Artifact and ArtifactData tools, only after you allowed it. Mail (sign-in codes, weekly emails) goes through an email delivery service.
 
-**Your own MCP servers (the MCP server check):** about 20 seconds after a session starts, in the background (30
+**Your own MCP servers (the MCP server check):** about 20 seconds after session start, signed out too, in the background (30
 seconds at most), the plugin asks Claude Code the state of every MCP server in `~/.claude.json` (yours and the
 project's entry) and the project root's `.mcp.json`, and checks only those waiting on a sign-in or failed: a remote
 (http) server gets one MCP `initialize` request at its configured URL, with its configured headers and those of its
-`headersHelper` command (at most 10 seconds); a local (stdio) command is looked up (`where.exe` or `command -v`) and
-run with its configured arguments and environment for at most 5 seconds, sending one `initialize` on standard input.
+`headersHelper` command (at most 10 seconds); a local (stdio) command is looked up (`where.exe` or `command -v`; a
+bare name is never taken from the project folder) and run with its configured arguments and environment for at most 5 seconds, sending one `initialize` on standard input.
 Nothing goes to our service. A server not approved in Claude Code, that an organization MCP policy blocks, or that
 it does not list is never run; connected or turned-off servers, plugin servers and claude.ai connectors are never
 checked. `/agent-services mcp check [<server>]` runs it on demand, listing skipped servers as "not run (not approved
@@ -163,7 +163,7 @@ None of this is sent, except as listed in section 1.
 | `agent-state.md` in a project | read: the plan (a line per step with its dependencies and optional `owns:` file globs) and the phase; written only by the `task_state` plan ops (`plan_goal` the goal, `plan_add` and `plan_set` one step line, `plan_run` the first line), every other line kept |
 | `decisions.md` in a project (`notes.md` when only that exists) | one line appended each time Claude calls `task_state` op `decide`; never rewritten |
 | `refs/agent-services/snap/<id>` in a project's git repository | working-tree snapshots taken when a prompt of yours starts (labelled in the undo list by the prompt's first 60 characters, secrets masked), before background subagents start and after turns that changed state; the newest 50 kept; never pushed by a normal branch push (a `git push --mirror` would send them) |
-| `~/.agent-services/backups/` | Always on, including signed-out sessions. Before supported shell deletes and overwrites, keeps one verified copy per path and records its path, time, size and file count in `index.json`. On another Windows drive the copy can go in `<drive>:/.agent-services-backups/` if the filesystem supports a folder restricted to the current user. Copies of unchanged git-tracked files expire after 5 days. Other copies stay until removed with the undo tool. A backup over 1 GB triggers a refusal and the user is told when the store exceeds 10 GB. |
+| `~/.agent-services/backups/` | Always on, signed out too. Before supported shell deletes and overwrites, keeps one verified copy per path, its path, time, size and file count in `index.json`. On another Windows drive the copy can go in `<drive>:/.agent-services-backups/` if the filesystem can restrict a folder to the current user. Copies of unchanged git-tracked files expire after 5 days; others stay until removed with the undo tool. A backup over 1 GB triggers a refusal. A copy not finished in about 8 seconds is dropped and the call refused once; only an overwrite of 1 MB or less runs, with a note that none was made. You are told when the store exceeds 10 GB. |
 | `agent-reports/<session>/` in the plugin's data folder | a subagent report over the served cap, kept until you delete it |
 
 Local receipts keep times, action types and small numbers by day and hashed session in the plugin store for 90 days (up to 500 events per session per day); none is uploaded. `/agent-services receipt share` overwrites `receipt/index.html` in the local data folder with counts, times, action types and the estimated cost difference only.

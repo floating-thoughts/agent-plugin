@@ -111,6 +111,10 @@ function prune(): void {
   for (const k of s.slice(0, Math.max(0, s.length - 50))) delete starts[k]
 }
 
+export function cacheCompacted(): void {
+  lastMain = null
+}
+
 export function cacheStepStart(e: Obj, at?: number): void {
   try {
     if (!isObj(e) || typeof e.turnId !== 'string' || e.agentId) return

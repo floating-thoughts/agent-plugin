@@ -1,18 +1,23 @@
 import { rulesTable, servedRegex } from './rules'
-import { exitOf, stagesOf } from './evidence'
+import { programBase, programWords, shellLine, splitOutsideQuotes } from './cmdguard'
+import { exitOf, stagesOf, textVerdict } from './evidence'
 import { BRIEF_LABEL } from './flow'
 import { isFinished } from './quiet'
 
 type Obj = Record<string, any>
 type Texts = Record<string, string>
-type FR = { failed?: string[]; neutral?: string[]; meta?: string[]; cause?: string[]; fix?: string[]; past?: string[]; earlier?: string[]; report_head?: string; side_effect?: string; deny?: string; texts?: Texts }
+type FR = { side_effect?: string; deny?: string; texts?: Texts }
 export type Entry = {
-  key: string; agent: string; tool: string; step: string; sig: string; seq: number; match: string; prompt: number
+  key: string; agent: string; tool: string; step: string; sig: string; said: string; seq: number; match: string; prompt: number
   denied: boolean; sideEffect: boolean; expensive: boolean
+  look: boolean; missing: boolean; kind: string
+  program?: string
   rounds: number; asked: number; state: 'open' | 'fixed' | 'skipped' | 'needs_user' | 'expected' | 'exhausted' | 'carried' | 'refused' | 'rerunning'; notified: boolean
   task?: string
+  access?: boolean
+  again?: true
 }
-type Call = { seq: number; agent: string; tool: string; ok: boolean; match: string; alt: string; test: boolean; cmd: string; testWrite: string }
+type Call = { seq: number; agent: string; tool: string; ok: boolean; match: string; alt: string; test: boolean; cmd: string; path: string; testWrite: string }
 export type ReportBlock = { kind: 'report' | 'expected'; text: string; step: string; cause: string; evidence: string; fix: string; fixed: string; skipped: string; needsUser: string }
 
 export const SUB_BLOCK_CAP = 4
@@ -21,8 +26,8 @@ let calls: Call[] = []
 let seq = 0
 let promptNo = 0
 let subBlocks: Record<string, number> = {}
-let handback: string[] = []
-let gapSaid: string[] = []
+let handback: { key: string; text: string }[] = []
+const paused = new Set<string>()
 let names: Record<string, string> = {}
 let owners = new Map<string, string>()
 let seenBlocks: string[] = []
@@ -50,9 +55,10 @@ const words = (t: string): Set<string> => {
   const stop = new Set('the and for with from that this was were are not but has have had its into out via one all any then than when after before failed fail fails failing error errors cause evidence fix fixed tried report step'.split(' '))
   return new Set((t.toLowerCase().match(/[a-z0-9_.\-/]{3,}|[\u4e00-\u9fff]{2,}/g) ?? []).map((w) => w.replace(/[.\-/]+$/, '')).filter((w) => w.length >= 3 && !stop.has(w) || /[\u4e00-\u9fff]/.test(w)))
 }
-const label = (e: Entry): string => `${e.step}${e.sig ? ` (${e.sig})` : ''}`
+const label = (e: Entry): string => `${e.step}${e.said ? ` (${e.said})` : ''}`
 const isShell = (tool: string): boolean => tool === 'Bash' || tool === 'PowerShell'
 const sideEffectOf = (step: string): boolean => rxOf(fr()?.side_effect)?.test(step) ?? false
+const untested = (cmd: string, tool: string): string => stagesIn(cmd).filter((s) => !stagesOf(s, tool).some((h) => h.kind === 'test')).join('\n')
 const sep = '\\s*[:\\uff1a\\-]'
 const fieldNames = '(?:Cause|Evidence|Tried|Fix|Fixed|Skipped|Needs user)'
 
@@ -103,24 +109,135 @@ const hashOf = (t: string): string => {
 const nameKey = (tool: string, input: Obj): string =>
   tool === 'Agent' || tool === 'Task' ? `agent:${String(input.description ?? input.subagent_type ?? '').toLowerCase()}` : ''
 
+const saidOf = (text: string): string => (text.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !/^exit code:? -?\d+$/i.test(l)) ??
+  (/exit code:? (-?\d+)/i.exec(text)?.[0] ?? '')).slice(0, 120)
+
 export function sigOf(text: string): string {
-  const line = text.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !/^exit code:? -?\d+$/i.test(l)) ?? (/exit code:? (-?\d+)/i.exec(text)?.[0] ?? '')
-  return line.toLowerCase().replace(/0x[0-9a-f]+|[0-9a-f]{8,}|\d+/g, '#').slice(0, 60)
+  return saidOf(text).toLowerCase().replace(/0x[0-9a-f]+|[0-9a-f]{8,}|\d+/g, '#').slice(0, 60)
+}
+
+const LOOK = /^(?:cat|type|head|tail|less|more|ls|dir|find|fd|stat|wc|e?grep|fgrep|rg|findstr|gc|gci|gi|sls|get-content|get-childitem|get-item|select-string|test-path|resolve-path)$/
+const headOf = (stage: string): string => stage.trim().split(/\s+/)[0]?.replace(/^.*[\\/]/, '').toLowerCase() ?? ''
+const stagesIn = (cmd: string): string[] => splitOutsideQuotes(cmd, /&&|\|\||;|\||\n/).map((s) => s.trim()).filter(Boolean)
+const isLook = (tool: string, cmd: string): boolean => isShell(tool) ? LOOK.test(headOf(stagesIn(cmd)[0] ?? '')) : ['Read', 'Grep', 'Glob'].includes(tool)
+
+const MISSING = /\bNo module named\b|is not recognized as\b|CommandNotFoundException|\bcommand not found\b|\bmissing script\b|: not found\s*$/im
+const notThere = (program: string, text: string): boolean => program !== '' && text.split(/\r?\n/).some((l) =>
+  MISSING.test(l) && !/No module named|missing script/i.test(l) && l.toLowerCase().split(/[\s:'"\u2018\u2019]+/).includes(program))
+const NO_ACCESS = /\bCategoryInfo\s*:\s*PermissionDenied\b|\b(?:EPERM|EACCES)\b|\baccess(?: to [^\n]{1,200})?(?: is| was)? denied\b|\boperation not permitted\b/i
+const PS_ERROR = /\bTraceback \(most recent|\b\w*(?:Error|Exception)\b[^\n]{0,40}:|\bError \[|^\s*(?:error|fatal|npm err!)|\bfailures=[1-9]|FullyQualifiedErrorId\s*:(?!\s*NativeCommandError)/im
+
+const READ_CMDLET = /^(?:get|select|where|sort|format|measure|group|out|test|resolve|join|convertto)-[a-z]+\b/i
+
+function gitRest(words: string[]): string[] {
+  let at = 1
+  while (words[at]?.startsWith('-')) at += /^-c$/i.test(words[at]!) ? 2 : 1
+  return words.slice(at).filter((w) => !/^\d?>/.test(w))
+}
+
+function psReads(pipeline: string): 'cmdlet' | 'git' | null {
+  const [first = '', ...rest] = splitOutsideQuotes(pipeline, /\|/).map((s) => s.trim())
+  const calls = pipeline.replace(/'[^']*'|"[^"$]*"/g, "''").match(/(?<=[({]\s*)&?\s*[a-z.\\/][^\s(){}]*/gi) ?? []
+  if (![...rest, ...calls].every((s) => READ_CMDLET.test(s))) return null
+  if (READ_CMDLET.test(first) || /^(?:cd|set-location)\b/i.test(first)) return 'cmdlet'
+  const words = programWords(first)
+  const [sub = '', ...args] = programBase(words[0] ?? '') === 'git' ? gitRest(words) : []
+  const lists = /^(?:status|diff|log|show|ls-files)$/.test(sub) || sub === 'branch' && args.every((a) => a.startsWith('-'))
+  return lists && (rest.length > 0 || /\s2>/.test(first)) && !args.some((a) => /^--(?:error-unmatch|exit-code|quiet|check)$/.test(a)) ? 'git' : null
+}
+
+export function doneAnyway(tool: string, cmd: string, done: Obj, text: string): boolean {
+  if (!isShell(tool) || exitOf(done, text) !== 1) return false
+  if (/\bgit\b[^\n]*\bcommit\b/.test(cmd) && /^nothing to commit\b/m.test(text)) return true
+  if (tool !== 'PowerShell') return false
+  const items = splitOutsideQuotes(cmd, /;|\n/).map((s) => s.trim()).filter(Boolean)
+  const pipelines = (s: string) => splitOutsideQuotes(s, /&&|\|\|/).map((x) => x.trim()).filter(Boolean)
+  const verdict = textVerdict(text)
+  if (verdict === 'green') {
+    const last = splitOutsideQuotes(items[items.length - 1] ?? '', /\|/).pop()!.trim()
+    return (/\s2>&1$/.test(last) || READ_CMDLET.test(last)) && items.flatMap(pipelines).filter((p) => !psReads(p)).length === 1 && !FAILED.test(text)
+  }
+  if (verdict || PS_ERROR.test(text) || MISSING.test(text) || NO_ACCESS.test(text)) return false
+  const stops = items.some((s) => STOPS.test(s))
+  for (const item of [...items].reverse()) {
+    const kinds = pipelines(item).map(psReads)
+    if (kinds.includes(null)) return false
+    if (!stops && kinds.includes('git')) return true
+  }
+  return items.length > 0
+}
+
+const ANSWERS = /^(?:[ef]?grep|rg|find|findstr|test|\[\[?|where|which|select-string|sls|test-path|ls|pgrep|get-command|gcm|get-process)$/
+const PASSES = /^(?:head|tail|sort|uniq|wc|cut|tr|cat|tee|nl|echo|printf|true)$/
+const READS = /^(?:cd|set-location|pushd|popd|push-location|pop-location|export|set|pwd|sed|awk|cut|sort|uniq|tr|tee|nl|echo|printf|write-output|write-host|sleep|true|test|\[\[?|which|where|sls|pgrep|diff|cmp|exit|return)$/
+const SILENT = /^(?:cd|set-location|export|set|test|\[\[?|true|sleep)$/
+const STOPS = /(?:^|[\s({])(?:exit|return|throw)\b|^set\s+-(?:[a-z]*e|o\s+errexit)/
+const FAILED = /(?<!\b0 )\b(?:failed|failure|cannot|unable to)\b/i
+const CLOSES = /^(?:done|fi|esac|[})]+|#.*|exit \$(?:LASTEXITCODE|\?))$/i
+const SAYS_ERROR = /^(?:\S+ : )?(?:fatal|error|\w+ parse error|(?:\(eval\)|zsh):(?:\w+:)?\d+):|^\s+\+ FullyQualifiedErrorId\s*:(?!\s*NativeCommandError)|^The system cannot find |^\u7cfb\u7edf\u627e\u4e0d\u5230/im
+const DIFF_LINE = /^[ +\-<>@\\]/
+
+function lineEnd(cmd: string, tool: string, depth = 0): { words: string[]; before: string[]; guards: string[] } {
+  const parts = (t: string, sep: RegExp) => splitOutsideQuotes(t, sep).map((x) => x.trim()).filter(Boolean)
+  const items = parts(cmd.replace(/(&&|\|)[ \t]*\r?\n/g, '$1 ').replace(/[\\`]\r?\n/g, ' '), /;|\n/)
+  while (items.length > 1 && CLOSES.test(items[items.length - 1]!)) items.pop()
+  const either = parts((items.pop() ?? '').replace(/^(?:do|then|else)\s+/, ''), /\s&\s|\|\|/)
+  const must = parts(either.pop() ?? '', /&&/)
+  const passes = (stage: string) => PASSES.test(programBase(programWords(stage)[0] ?? ''))
+  const after: string[] = []
+  while (must.length > 1 && passes(must[must.length - 1]!)) after.push(must.pop()!)
+  const pipe = parts(must.pop() ?? '', /\|/)
+  while (pipe.length > 1 && passes(pipe[pipe.length - 1]!)) after.push(pipe.pop()!)
+  const words = programWords(pipe.pop() ?? '')
+  const before = [...items, ...either, ...must, ...pipe, ...after].flatMap(stagesIn)
+  const pipefail = /\bpipefail\b/.test(cmd)
+  const deciding = [...(items.some((s) => STOPS.test(s)) ? items : []), ...must].flatMap((t) => parts(t, /&&|\|\|/))
+    .flatMap((t) => parts(t, /\|/).slice(pipefail || tool === 'PowerShell' ? 0 : -1))
+  const cmdlet = tool === 'PowerShell' && /^(?:select-string|sls|test-path)$/i.test(words[0] ?? '')
+  const guards = cmdlet ? before : [...deciding, ...(pipefail ? pipe : [])]
+  const inner = depth < 3 ? shellLine(words) : null
+  if (inner === null) return { words, before, guards }
+  const end = lineEnd(inner, /^(?:pwsh|powershell)$/.test(programBase(words[0]!)) ? 'PowerShell' : 'Bash', depth + 1)
+  return { words: end.words, before: [...before, ...end.before], guards: [...guards, ...end.guards] }
+}
+
+function onlyReads(stage: string): boolean {
+  const s = stage.replace(/^(?:(?:if|elif|while|until|do|then|else)\s+|[!({]\s*)+/, '')
+  const words = programWords(s)
+  const base = programBase(words[0] ?? '')
+  if (base === 'git') return /^(?:status|diff|log|show|ls-files|check-ignore|grep|blame|rev-parse|rev-list|cat-file|describe|shortlog)$/.test(gitRest(words)[0] ?? '')
+  return LOOK.test(headOf(s)) || READS.test(base) || CLOSES.test(s)
+}
+
+function answeredNo(cmd: string, tool: string, said: string): boolean {
+  const { words, before, guards } = lineEnd(cmd, tool)
+  const base = programBase(words[0] ?? '')
+  const sub = base === 'git' ? gitRest(words)[0] : ''
+  const differs = /^(?:diff|cmp|fc)$/.test(base) || sub === 'diff'
+  if (!differs && !ANSWERS.test(base) && sub !== 'grep' && sub !== 'check-ignore') return false
+  const guarded = !guards.every(onlyReads)
+  if (guarded && !(sub === 'diff' && /^diff --git /m.test(said))) return false
+  if (!said) return true
+  if (!differs && before.every((c) => SILENT.test(programBase(programWords(c)[0] ?? '')))) {
+    return base === 'where' && (tool !== 'PowerShell' || /^(?:INFO|\u4fe1\u606f): /m.test(said)) || base === 'which' && /^which: no /m.test(said)
+  }
+  const text = differs ? said.split(/\r?\n/).filter((l) => !DIFF_LINE.test(l)).join('\n') : said
+  if (SAYS_ERROR.test(text) || differs && /^\s+\+ FullyQualifiedErrorId\s*:(?!\s*NativeCommandError)/m.test(said)) return false
+  const names = [base, ...before.map((c) => programBase(programWords(c)[0] ?? ''))].filter((n) => /^[\w.+-]+$/.test(n) && !/^(?:echo|printf|test|type)$/.test(n))
+  const name = [...new Set(names)].map((n) => n.replace(/[.+]/g, '\\$&')).join('|')
+  if (new RegExp(`^(?:\\S+ : )?(?:(?:[a-z]:)?[^\\n:]*[\\\\/])?(?:${name}|(?:ba|da|z|k)?sh)(?:\\.exe)?: (?!warning)|^'(?:${name})' `, 'im').test(text)) return false
+  if (before.every(onlyReads)) return true
+  if (textVerdict(text) === 'red' || PS_ERROR.test(text) || MISSING.test(text) || NO_ACCESS.test(text)) return false
+  return !guarded || !FAILED.test(text)
 }
 
 export function expectedFailure(e: Obj, done: Obj, testWrittenBefore: boolean): boolean {
+  const text = textOf(done.result)
+  if (e.tool === 'Agent') return /^agent path \S+ already exists/i.test(text)
   if (!isShell(e.tool)) return false
   const cmd = String((isObj(e.input) ? e.input.command : e.command) ?? '').trim()
-  const text = textOf(done.result)
-  const exit = exitOf(done, text)
-  const rest = text.replace(/^\s*exit code:? -?\d+\s*/i, '').trim()
-  const last = cmd.split(/&&|\|\||;|\|/).map((s) => s.trim()).filter(Boolean).pop() ?? ''
-  const head = last.split(/\s+/)[0]?.replace(/^.*[\\/]/, '').toLowerCase() ?? ''
-  if (exit === 1 && ['diff', 'cmp', 'fc'].includes(head)) return true
-  if (exit === 1 && /^git\s+diff\b/.test(last)) return true
-  if (exit === 1 && rest === '' && ['grep', 'egrep', 'fgrep', 'rg', 'find', 'test', '[', 'findstr', 'where', 'where.exe', 'which', 'select-string', 'test-path', 'ls'].includes(head)) return true
-  if (testWrittenBefore && stagesOf(cmd, e.tool).some((h) => h.kind === 'test')) return true
-  return false
+  if (exitOf(done, text) === 1 && answeredNo(cmd, e.tool, text.replace(/^\s*exit code:? -?\d+\s*/i, '').trimEnd())) return true
+  return testWrittenBefore && stagesOf(cmd, e.tool).some((h) => h.kind === 'test')
 }
 
 export function expensiveStep(step: string, tool = 'Bash'): boolean {
@@ -161,43 +278,11 @@ export function reportBlocks(message: string): ReportBlock[] {
   return out
 }
 
-export function failureGap(text: string, closed: readonly string[] = []): string | null {
-  const f = fr()
-  const failed = rxOf(f?.failed)
-  if (!f || !failed) return null
-  let body = String(text ?? '').slice(-8192)
-  for (const b of reportBlocks(body)) body = body.replace(b.text, ' ')
-  const head = typeof f.report_head === 'string' && f.report_head.length <= 512 ? rxOf(f.report_head, 'im') : null
-  const at = head ? body.search(head) : -1
-  if (at >= 0) body = body.slice(0, at)
-  const neutral = rxOf(f.neutral, 'gi')
-  if (neutral) body = body.replace(neutral, ' ')
-  const causeRx = rxOf(f.cause, 'im')
-  const fixRx = rxOf(f.fix, 'im')
-  const cause = causeRx?.test(body) ?? false
-  const fix = fixRx?.test(body) ?? false
-  if (cause && fix) return null
-  const past = rxOf(f.past)
-  const earlier = rxOf(f.earlier)
-  const meta = rxOf(f.meta)
-  const shut = closed.map((c) => words(c))
-  const lines = body.replace(/```[\s\S]*?(?:```|$)/g, ' ').split(/\r?\n/).filter((l) => !/^\s*(?:>\s*)?(?:[-*+\u2022]|\d+[.)]|#{1,6})\s/.test(l))
-  const bare = (q: string) => q.replace(/`[^`]*`|"[^"]*"|\u201c[^\u201d]*\u201d|\u300c[^\u300d]*\u300d|\u300e[^\u300f]*\u300f/g, ' ')
-  for (const s of lines.flatMap((l) => l.split(/(?<=[.!?])\s+|(?<=[\u3002\uff01\uff1f])/))) {
-    const quote = s.trim()
-    if (!quote || !failed.test(bare(quote))) continue
-    if (meta?.test(quote)) continue
-    const w = words(quote)
-    if (shut.some((c) => [...w].some((x) => c.has(x)))) continue
-    if (fixRx?.test(quote)) continue
-    if (causeRx?.test(quote) && past?.test(quote) && (earlier?.test(quote) || fix)) continue
-    return quote.length > 120 ? `${quote.slice(0, 120)}...` : quote
-  }
-  return null
+export function matchEntry(open: Entry[], b: ReportBlock): Entry | null {
+  return open.length === 1 ? open[0]! : closest(open, b)
 }
 
-export function matchEntry(open: Entry[], b: ReportBlock): Entry | null {
-  if (open.length === 1) return open[0]!
+function closest(open: Entry[], b: ReportBlock): Entry | null {
   const bs = words(b.step)
   const all = words(`${b.step} ${b.cause} ${b.evidence}`)
   const shared = (a: Set<string>, w: Set<string>) => [...a].filter((x) => w.has(x)).length
@@ -244,7 +329,7 @@ function launchedTask(input: Obj, done: Obj, text: string): string | null {
 
 function settleReruns(): void {
   for (const x of entries) if (x.state === 'rerunning' && x.task && isFinished(x.task)) x.state = 'fixed'
-  const left = entries.filter((x) => x.tool === 'background' && x.agent && ['open', 'exhausted'].includes(x.state) && isFinished(x.agent))
+  const left = entries.filter((x) => (x.tool === 'background' || paused.has(x.agent)) && x.agent && ['open', 'exhausted'].includes(x.state) && isFinished(x.agent))
   for (const a of new Set(left.map((x) => x.agent))) handOver(a, left.filter((x) => x.agent === a))
 }
 
@@ -274,8 +359,10 @@ export function reportToolEnd(e: Obj, done: Obj): Obj {
     const input = isObj(e.input) ? e.input : e
     const text = textOf(done.result) || (typeof done.deny === 'string' ? done.deny : '')
     const refused = refusedCall(done, text)
-    const userDeny = refused || (rxOf(fr()!.deny)?.test(text.slice(0, 4000)) ?? false)
-    const failed = done.isError === true || refused
+    const cmd = String(input.command ?? '')
+    const ran = isShell(tool) && /^\s*Exit code\b/i.test(text)
+    const userDeny = refused || !ran && (rxOf(fr()!.deny)?.test(text.slice(0, 4000)) ?? false)
+    const failed = refused || done.isError === true && !doneAnyway(tool, cmd, done, text)
     const task = failed ? null : launchedTask(input, done, text)
     if (!failed && (tool === 'TaskStop' || tool === 'KillShell')) {
       for (const x of entries) {
@@ -293,13 +380,15 @@ export function reportToolEnd(e: Obj, done: Obj): Obj {
     const testWrite = write && /(?:^|[\\/])(?:tests?|__tests__|spec)[\\/]|(?:^|[\\/_.])(?:test|spec)[_.]|_test\.|\.test\.|\.spec\./i.test(path)
       ? path.replace(/^.*[\\/]/, '').toLowerCase() : ''
     seq += 1
-    const cmd = String(input.command ?? '')
     const step = stepOf({ ...e, input })
     const match = stepKey(tool, input)
+    const kind = isShell(tool) ? stagesOf(cmd, tool)[0]?.kind ?? '' : ''
     const isTest = isShell(tool) && stagesOf(cmd, tool).some((h) => h.kind === 'test')
+    const program = isShell(tool) ? /^sh:(\S*)/.exec(match)![1]! : ''
+    const look = isLook(tool, cmd)
     const firstRun = isTest && failed && firstRunOfWrittenTest(agent, cmd)
     const alt = nameKey(tool, input)
-    calls.push({ seq, agent, tool, ok: !failed && task === null, match, alt, test: isTest, cmd: cmd.slice(0, 300), testWrite: failed ? '' : testWrite })
+    calls.push({ seq, agent, tool, ok: !failed && task === null, match, alt, test: isTest, cmd: cmd.slice(0, 300), path, testWrite: failed ? '' : testWrite })
     calls = calls.slice(-300)
     let out = done
     if (failed && (refused || !expectedFailure({ ...e, input }, done, firstRun))) {
@@ -307,12 +396,16 @@ export function reportToolEnd(e: Obj, done: Obj): Obj {
       const state = refused ? 'refused' as const : 'open' as const
       const key = `${agent}|${step}|${sig}`
       const had = entries.find((x) => x.key === key)
+      if (had && !agent && !refused && !had.again && ['open', 'exhausted', 'carried'].includes(had.state) && fr()!.texts?.again) {
+        had.again = true
+        out = { ...out, context: [...(Array.isArray(out.context) ? out.context : []), fill(fr()!.texts!.again!, { step })] }
+      }
       if (had && had.prompt < promptNo) {
         Object.assign(had, { state, rounds: 0, asked: 0, notified: false, denied: userDeny })
       } else if (had) {
         if (had.state !== 'exhausted' && had.state !== 'open') had.state = state
       } else {
-        entries.push({ key, agent, tool, step, sig, seq, match, prompt: promptNo, denied: userDeny, sideEffect: isShell(tool) && sideEffectOf(cmd),
+        entries.push({ key, agent, tool, step, sig, said: saidOf(text), look, missing: MISSING.test(text), ...(notThere(program, text) ? { program } : {}), kind, seq, match, prompt: promptNo, denied: userDeny, sideEffect: isShell(tool) && sideEffectOf(untested(cmd, tool)), access: NO_ACCESS.test(text),
           expensive: expensiveStep(step, tool), rounds: 0, asked: 0, state, notified: false })
         entries = entries.slice(-100)
       }
@@ -320,8 +413,9 @@ export function reportToolEnd(e: Obj, done: Obj): Obj {
       if (refused && !/agent-services/i.test(text)) for (const x of entries) if (x.agent === agent && x.match === match && x.state === 'open') x.denied = true
     } else if (!failed) {
       for (const x of entries) {
-        if (x.agent !== agent || x.seq >= seq || !(x.match === match || x.match === alt && x.tool === 'background')) continue
-        if (!['open', 'exhausted', 'refused', 'rerunning'].includes(x.state)) continue
+        if (x.agent !== agent || x.seq >= seq || !['open', 'exhausted', 'refused', 'rerunning'].includes(x.state)) continue
+        const another = task === null && x.state === 'open' && (x.look && look || x.missing && isShell(tool) && !look && (kind !== '' && x.kind === kind || !!x.program && x.program === program))
+        if (!another && x.match !== match && !(x.match === alt && x.tool === 'background')) continue
         if (task === null) x.state = 'fixed'
         else if (x.state !== 'refused') Object.assign(x, { state: 'rerunning', task })
       }
@@ -334,9 +428,10 @@ export function reportToolEnd(e: Obj, done: Obj): Obj {
         const keys = Object.keys(names)
         for (const k of keys.slice(0, Math.max(0, keys.length - 50))) delete names[k]
       }
+      const due = handback.filter((h) => entries.some((x) => x.key === h.key && x.state === 'open'))
       if (handback.length) {
         const t = fr()?.texts?.handback
-        if (t) out = { ...out, context: [...(Array.isArray(out.context) ? out.context : []), fill(t, { list: handback.join('; ') })] }
+        if (t && due.length) out = { ...out, context: [...(Array.isArray(out.context) ? out.context : []), fill(t, { list: due.map((h) => h.text).join('; ') })] }
         handback = []
       }
     }
@@ -354,7 +449,8 @@ export function reportNotices(notices: readonly { id: string | null; call: strin
       const named = /"([^"]{1,80})"/.exec(n.summary)?.[1] ?? n.summary.slice(0, 60)
       const sub = /^\s*agent\b/i.test(n.summary)
       const step = `background ${sub ? 'subagent' : 'command'} "${named}"`.slice(0, 80)
-      const sig = (/exit code[:\s]+-?\d+/i.exec(n.summary)?.[0] ?? (n.status || 'failed')).toLowerCase().replace(/\d+/g, '#')
+      const said = (/exit code[:\s]+-?\d+/i.exec(n.summary)?.[0] ?? (n.status || 'failed')).toLowerCase()
+      const sig = said.replace(/\d+/g, '#')
       const agent = owners.get(n.id ?? '') ?? owners.get(n.call ?? '') ?? reader
       const key = `${agent}|${step}|${sig}|${task}`
       if (!task || entries.some((x) => x.key === key)) continue
@@ -362,7 +458,7 @@ export function reportNotices(notices: readonly { id: string | null; call: strin
       for (const x of entries) if (x.state === 'rerunning' && x.task && (x.task === n.id || x.task === n.call)) x.state = stopped ? 'open' : 'carried'
       if (stopped) continue
       seq += 1
-      entries.push({ key, agent, tool: 'background', step, sig, seq, match: sub ? nameKey('Agent', { description: named }) : stepKey('Bash', { command: named }),
+      entries.push({ key, agent, tool: 'background', step, sig, said, look: false, missing: false, kind: '', seq, match: sub ? nameKey('Agent', { description: named }) : stepKey('Bash', { command: named }),
         prompt: promptNo, denied: false, sideEffect: !sub && sideEffectOf(named), expensive: expensiveStep(named), rounds: 0, asked: 0, state: 'open', notified: false })
       entries = entries.slice(-100)
     }
@@ -374,7 +470,7 @@ export function reportOpen(step: string, sig: string, agent = ''): void {
   if (entries.some((x) => x.key === key && x.state === 'open')) return
   seq += 1
   const server = /^MCP server (\S+)/.exec(step)?.[1]
-  entries.push({ key, agent, tool: 'mcp', step: step.slice(0, 80), sig: sig.slice(0, 60), seq, match: server ? `mcp:${server.toLowerCase()}` : `mcp:${step}`,
+  entries.push({ key, agent, tool: 'mcp', step: step.slice(0, 80), sig: sig.slice(0, 60), said: sig.slice(0, 60), look: false, missing: false, kind: '', seq, match: server ? `mcp:${server.toLowerCase()}` : `mcp:${step}`,
     prompt: promptNo, denied: false, sideEffect: false, expensive: false, rounds: 0, asked: 0, state: 'open', notified: false })
 }
 
@@ -390,6 +486,13 @@ export function reportPrompt(e: Obj): string | null {
   } catch {
     return null
   }
+}
+
+export const reportSettled = (task: string): boolean =>
+  entries.some((x) => x.tool === 'background' && x.key.endsWith(`|${task}`) && ['expected', 'fixed'].includes(x.state))
+
+export function startedBy(agent: string, task: string): boolean {
+  return owners.get(task) === agent
 }
 
 export function reportHasOpen(agent: string): boolean {
@@ -411,43 +514,35 @@ export function reportStop(agent: string, message: string, earlier: readonly str
     const extra = earlier.flatMap((m) => reportBlocks(m)).filter((b) => !ownTexts.includes(b.text) && !seenBlocks.includes(b.text))
     const blocks = [...extra, ...own]
     seenBlocks = [...seenBlocks, ...blocks.map((b) => b.text)].slice(-50)
-    const notes = settle(agent, blocks, message, t).notes
-    if (notes.length) return notes.join('\n\n')
-    const left = open().filter((x) => x.asked < 2)
+    const told = open().filter((x) => x.asked)
+    const due = settle(agent, blocks, message, t).notes.filter(({ x }) => !told.includes(x) && !x.asked)
+    for (const { x } of due) x.asked = 1
+    for (const x of told) if (x.state === 'open') x.state = 'exhausted'
+    const left = open().filter((x) => !x.asked)
     if (left.length && t.need_report) {
       unreported?.(left.length)
-      for (const x of left) x.asked += 1
+      for (const x of left) x.asked = 1
       const per = left.map((x) => {
         const s = { step: x.step }
         if (x.denied) return t.need_deny ? fill(t.need_deny, s) : ''
         if (x.sideEffect) return t.need_side_effect ? fill(t.need_side_effect, s) : ''
+        if (x.access && t.need_deny_access) return fill(t.need_deny_access, s)
         const line = t.need_rerun ? fill(t.need_rerun, s) : ''
         return x.expensive && t.cheap && line ? `${line} ${t.cheap}` : line
       }).filter(Boolean)
-      return fill(t.need_report, { list: left.map(label).join('; '), steps: per.join(' ') })
+      due.push({ x: left[0]!, text: fill(t.need_report, { list: left.map(label).join('; '), steps: per.join(' ') }) })
     }
-    for (const x of open()) if (x.asked >= 2) x.state = 'exhausted'
-    const mine = entries.filter((x) => x.agent === agent && x.prompt === promptNo)
-    const closed = mine.filter((x) => x.state !== 'open').map((x) => `${x.step} ${x.sig}`)
-    const expected = blocks.some((b) => b.kind === 'expected') || toolExpected[agent] === promptNo
-    const quote = agent || !mine.some((x) => x.state === 'exhausted') || expected ? null : failureGap(message, closed)
-    if (quote && !gapSaid.includes(quote) && t.need_report) {
-      gapSaid = [...gapSaid, quote].slice(-20)
-      return fill(t.need_report, { list: `"${quote}"`, steps: t.need_rerun ? fill(t.need_rerun, { step: quote }) : '' })
-    }
-    return null
+    return due.length ? due.map((n) => n.text).join('\n\n') : null
   } catch {
     return null
   }
 }
 
 function holdMark(): () => void {
-  const said = gapSaid
   const was = entries.filter((x) => x.agent === '' && x.state === 'open').map((x) => ({ x, asked: x.asked, rounds: x.rounds }))
   return () => {
-    gapSaid = said
     for (const { x, asked, rounds } of was) {
-      if (x.state === 'exhausted' && asked < 2) x.state = 'open'
+      if (x.state === 'exhausted' && !asked) x.state = 'open'
       if (x.state === 'open') Object.assign(x, { asked, rounds })
     }
   }
@@ -458,14 +553,19 @@ export function reportUngiven(): void {
   ungiven = null
 }
 
-function settle(agent: string, blocks: readonly ReportBlock[], message: string, t: Texts): { notes: string[]; whys: Record<string, string>; matched: number } {
+function settle(agent: string, blocks: readonly ReportBlock[], message: string, t: Texts): { notes: { x: Entry; text: string }[]; whys: Record<string, string>; matched: number; loose: ReportBlock[] } {
   const open = () => entries.filter((x) => x.agent === agent && x.state === 'open')
   const later = (x: Entry, ok?: boolean, match?: string) =>
     calls.some((c) => c.agent === agent && c.seq > x.seq && (ok === undefined || c.ok === ok) && (match === undefined || c.match === match || c.alt === match && x.tool === 'background'))
+  const passed = (x: Entry): boolean => {
+    const file = x.match.startsWith('file:') ? x.match.replace(/^.*[/:]/, '') : ''
+    return later(x, true, x.match) || file !== '' && calls.some((c) => c.agent === agent && c.seq > x.seq && c.ok && !isLook(c.tool, c.cmd) && `${c.cmd} ${c.path}`.toLowerCase().includes(file))
+  }
   const guess = /\b(?:maybe|probably|perhaps|might be|i guess|possibly|likely|seems? to be)\b|\u53ef\u80fd|\u4e5f\u8bb8|\u5927\u6982|\u5e94\u8be5\u662f/i
-  const notes: string[] = []
+  const notes: { x: Entry; text: string }[] = []
   const whys: Record<string, string> = {}
   let matched = 0
+  const loose: ReportBlock[] = []
   const aside = entries.filter((x) => x.agent === agent && (x.state === 'refused' && x.prompt === promptNo || x.state === 'rerunning'))
   for (const b of blocks) {
     if (aside.length && aside.includes(matchEntry([...open(), ...aside], b)!)) {
@@ -473,7 +573,10 @@ function settle(agent: string, blocks: readonly ReportBlock[], message: string, 
       continue
     }
     const x = matchEntry(open(), b)
-    if (!x) continue
+    if (!x) {
+      loose.push(b)
+      continue
+    }
     matched += 1
     if (b.kind === 'expected') {
       if (b.text.replace(/^[^:\uff1a\-]*[:\uff1a\-]/, '').trim()) x.state = 'expected'
@@ -485,29 +588,27 @@ function settle(agent: string, blocks: readonly ReportBlock[], message: string, 
       let why = ''
       if (!x.denied && !later(x)) why = t.why_no_check ?? 'nothing was run to check the step after it failed'
       else if (!x.denied && (!b.evidence || (guess.test(`${b.cause} ${b.evidence}`) && !concrete))) why = t.why_guess ?? 'the Evidence is missing or a guess'
-      else if (b.fixed && !b.skipped && !b.needsUser && !later(x, true, x.match)) why = t.why_no_pass ?? 'Fixed needs a passing run after the failure'
+      else if (b.fixed && !b.skipped && !b.needsUser && !passed(x)) why = t.why_no_pass ?? 'Fixed needs a passing run after the failure'
       if (why) {
         whys[x.key] = why
-        if (x.asked < 2 && t.reject) notes.push(fill(t.reject, { ...s, why }))
-        x.asked += 1
-        if (x.asked >= 3) x.state = 'exhausted'
+        if (t.reject) notes.push({ x, text: fill(t.reject, { ...s, why }) })
         continue
       }
       x.state = b.needsUser ? 'needs_user' : b.skipped ? 'skipped' : 'fixed'
       if (x.state === 'needs_user' && !x.notified && t.notify) {
         x.notified = true
-        if (!/^\W*(?:needs (?:you|the user)|action needed|\u9700\u8981\u4f60)/i.test(String(message).trimStart().split('\n')[0] ?? '')) notes.push(fill(t.notify, s))
+        if (!/^\W*(?:needs (?:you|the user)|action needed|\u9700\u8981\u4f60)/i.test(String(message).trimStart().split('\n')[0] ?? '')) notes.push({ x, text: fill(t.notify, s) })
       }
       continue
     }
     if (x.denied) {
-      if (t.deny && x.rounds < 1) notes.push(fill(t.deny, s))
+      if (t.deny && x.rounds < 1) notes.push({ x, text: fill(t.deny, s) })
       x.rounds = Math.max(x.rounds, 1)
       x.state = 'exhausted'
       continue
     }
     if (x.rounds >= 2) {
-      if (t.last && x.rounds === 2) notes.push(fill(t.last, s))
+      if (t.last && x.rounds === 2) notes.push({ x, text: fill(t.last, s) })
       x.rounds += 1
       if (x.rounds > 2) x.state = 'exhausted'
       continue
@@ -516,13 +617,13 @@ function settle(agent: string, blocks: readonly ReportBlock[], message: string, 
     let line = fill((x.rounds === 1 ? t.retry : t.recheck) ?? '', { ...s, round: x.rounds })
     if (x.sideEffect && t.side_effect) line = fill(t.side_effect, s)
     else if (x.expensive && t.cheap) line = `${line} ${t.cheap}`
-    if (line) notes.push(line)
+    if (line) notes.push({ x, text: line })
   }
-  return { notes, whys, matched }
+  return { notes, whys, matched, loose }
 }
 
-export function reportFromTool(agent: string, text: string): { blocks: number; matched: number; closed: string[]; open: string[]; notes: string[] } {
-  const none = { blocks: 0, matched: 0, closed: [] as string[], open: [] as string[], notes: [] as string[] }
+export function reportFromTool(agent: string, text: string): { blocks: number; matched: number; closed: string[]; open: string[]; settled: string[]; notes: string[] } {
+  const none = { blocks: 0, matched: 0, closed: [] as string[], open: [] as string[], settled: [] as string[], notes: [] as string[] }
   try {
     const t = fr()?.texts
     if (!t) return none
@@ -535,19 +636,25 @@ export function reportFromTool(agent: string, text: string): { blocks: number; m
     toolTexts = [...toolTexts, ...blocks.map((b) => b.text)].slice(-50)
     if (blocks.some((b) => b.kind === 'expected')) toolExpected[agent] = promptNo
     const before = left()
+    const over = entries.filter((x) => x.agent === agent && x.state !== 'open').reverse()
     const rounds = new Map(before.map((x) => [x.key, x.rounds]))
     const r = settle(agent, blocks, message, t)
-    const outcome: Record<string, string> = { fixed: 'fixed', skipped: 'skipped', needs_user: 'needs the user', expected: 'expected failure', exhausted: 'not closed; no more reminders for it' }
-    const closed = before.filter((x) => x.state !== 'open').map((x) => `${label(x)}: ${outcome[x.state] ?? x.state}`)
+    const outcome: Record<string, string> = { fixed: 'fixed', skipped: 'skipped', needs_user: 'needs the user', expected: 'expected failure' }
+    const closed = before.filter((x) => x.state !== 'open' && x.state !== 'exhausted').map((x) => `${label(x)}: ${outcome[x.state] ?? x.state}`)
     const open = left().map((x) => `${label(x)}: ${r.whys[x.key] ?? (x.rounds > (rounds.get(x.key) ?? x.rounds) ? 'the Report names a fix but no outcome yet' : 'no Report has closed it yet')}`)
-    return { blocks: blocks.length, matched: r.matched, closed, open, notes: r.notes }
+    const reason: Partial<Record<Entry['state'], string>> = { fixed: 'closed, a later call passed', carried: "closed with the user's next message", exhausted: 'not asked about again' }
+    const settled = r.loose.flatMap((b) => closest(over, b) ?? []).map((x) => `${label(x)}: ${reason[x.state] ?? 'closed before'}`)
+    return { blocks: blocks.length, matched: r.matched, closed, open, settled, notes: r.notes.map((n) => n.text) }
   } catch {
     return none
   }
 }
 
-export function reportSubagentStop(agent: string, message: string): string | null {
+export function reportSubagentStop(agent: string, message: string, waits = false): string | null {
   if (!agent) return null
+  if (waits) paused.add(agent)
+  else paused.delete(agent)
+  if (waits) return null
   const n = subBlocks[agent] ?? 0
   const block = n < SUB_BLOCK_CAP ? reportStop(agent, message) : null
   if (block) {
@@ -559,14 +666,14 @@ export function reportSubagentStop(agent: string, message: string): string | nul
 }
 
 function handOver(agent: string, left: readonly Entry[]): void {
-  handback = [...handback, ...left.filter((x) => x.state !== 'rerunning').map(label)].slice(-10)
   const name = names[agent] || agent
   for (const x of left) {
     const state = x.state === 'rerunning' ? 'rerunning' : 'open'
     x.state = 'skipped'
     const step = `subagent "${name}": ${x.step}`.slice(0, 140)
     const key = `|${step}|${x.sig}`
-    if (entries.some((y) => y.key === key && y.state === 'open')) continue
+    if (entries.some((y) => y.key === key && (y.state === 'open' || y.seq > x.seq))) continue
+    if (state === 'open') handback = [...handback, { key, text: label(x) }].slice(-10)
     seq += 1
     entries.push({ ...x, key, agent: '', step, seq, prompt: promptNo, rounds: 0, asked: 0, state, notified: false })
   }
@@ -581,7 +688,6 @@ export function reportStateForTest(reset = false): { entries: Entry[]; calls: nu
     promptNo = 0
     subBlocks = {}
     handback = []
-    gapSaid = []
     names = {}
     owners = new Map<string, string>()
     seenBlocks = []
@@ -589,5 +695,5 @@ export function reportStateForTest(reset = false): { entries: Entry[]; calls: nu
     toolTexts = []
     toolExpected = {}
   }
-  return { entries: entries.map((x) => ({ ...x })), calls: calls.length, handback: [...handback] }
+  return { entries: entries.map((x) => ({ ...x })), calls: calls.length, handback: handback.map((h) => h.text) }
 }

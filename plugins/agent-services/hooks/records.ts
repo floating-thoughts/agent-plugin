@@ -53,8 +53,10 @@ export function hmacSha256(key: Uint8Array, msg: Uint8Array): Uint8Array {
 export function typeWord(description: unknown): string {
   const parts = typeof description === 'string' ? description.split(PY_SPACE).filter((x) => x) : []
   if (!parts.length || scrub(parts[0]!) !== parts[0]) return ''
-  return [...parts[0]!].slice(0, 32).join('')
+  return [...taskWords(parts[0]!).split(' ')[0]!].slice(0, 32).join('')
 }
+
+export const taskWords = (name: string): string => name.replace(/^(final|code|deep)_review/i, '$1-review').replace(/_/g, ' ')
 
 function base(word: string): string {
   let b = (word.split(/[\\/]/).pop() ?? '').toLowerCase()

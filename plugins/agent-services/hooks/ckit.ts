@@ -3,13 +3,13 @@ import { b64Decode, b64Encode, concat, hex, utf8 } from './e2e'
 import type { Random } from './e2e'
 import { verifyEd25519 } from './sig'
 import { COMPANY_KIT_KEYS } from './contract'
-import { SealedError, ageOpen, canonical, keywrapObjectId, openKeyWrap, openNames, sealNames } from './sealed_crypto'
+import { SealedError, ageOpen, canonical, openNames, sealNames } from './sealed_crypto'
 import { kidOf, nextRoster } from './sealed_roster'
 import type { Roster, RosterMember } from './sealed_roster'
 import { identityPublic, newContentKey, signingSeed, wrapEpoch } from './sealed_keys'
 import type { Identity } from './sealed_keys'
 import { publishPack } from './brain_review'
-import { serveBrain } from './brain_serve'
+import { epochKey, serveBrain } from './brain_serve'
 import type { Send } from './brain_serve'
 
 type Obj = Record<string, unknown>
@@ -244,12 +244,6 @@ async function latestVersion(send: Send, vault: string, object: string): Promise
   return best
 }
 
-async function currentKey(send: Send, vault: string, epoch: number, encSk: string): Promise<Uint8Array> {
-  const got = (await send('/sealed/get', { vault, object: keywrapObjectId(vault, epoch) })) as Obj
-  if (typeof got?.data_b64 !== 'string') throw new Error('keywrap')
-  return openKeyWrap(b64Decode(got.data_b64), encSk)
-}
-
 async function freshKeywrap(send: Send, r: Roster, vault: string, epoch: number, author: { kid: string; seed: Uint8Array }, random: Random): Promise<Uint8Array> {
   const ck = newContentKey(random)
   const kw = await wrapEpoch(r, vault, epoch, ck, 1, author, random)
@@ -259,7 +253,7 @@ async function freshKeywrap(send: Send, r: Roster, vault: string, epoch: number,
 
 async function keyOrRepair(send: Send, r: Roster, vault: string, epoch: number, encSk: string, author: { kid: string; seed: Uint8Array }, random: Random): Promise<Uint8Array> {
   try {
-    return await currentKey(send, vault, epoch, encSk)
+    return await epochKey({ org: r.org, vault, epoch, identity: encSk }, () => r, send)
   } catch (e) {
     if (!(e instanceof Error) || e.message !== 'not_found') throw e
   }
