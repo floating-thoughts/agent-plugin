@@ -37,9 +37,11 @@ export function ageSecretBytes(ageSecret: string): Uint8Array {
   if (typeof ageSecret !== 'string' || !ageSecret.startsWith('AGE-SECRET-KEY-1') || ageSecret !== ageSecret.toUpperCase()) {
     throw new Error('age identity')
   }
-  const d = bech32.decodeToBytes(ageSecret)
-  if (d.prefix !== 'age-secret-key-' || d.bytes.length !== 32) throw new Error('age identity')
-  return d.bytes
+  try {
+    const d = bech32.decodeToBytes(ageSecret)
+    if (d.prefix === 'age-secret-key-' && d.bytes.length === 32) return d.bytes
+  } catch {}
+  throw new Error('age identity')
 }
 
 export function ageKeys(secret: Uint8Array): { identity: string; recipient: string } {
@@ -177,6 +179,7 @@ export async function wrapEpoch(
 
 export function recoveryRoster(
   prev: Roster, sheet: RecoverySheet, pinnedRoot: string, fresh: Identity, lostDevs: string[], random: Random, t: number = now(),
+  names: string = prev.names,
 ): { roster: Roster; contentKeys: Record<string, Uint8Array> } {
   const why = checkRecoverySheet(sheet, prev, pinnedRoot)
   if (why) throw new Error(why)
@@ -196,7 +199,7 @@ export function recoveryRoster(
     devices: [...keep, { dev: fresh.dev, enc: p.enc, sig_pk: p.sig_pk, added: t, verified: true }],
   })
   const seed = recoverySigningKey(sheet.ageSecret)
-  const { roster, rotated } = nextRoster(prev, { members, rotate: brains }, { kind: 'recovery', seed, pk: ed25519.getPublicKey(seed) }, t)
+  const { roster, rotated } = nextRoster(prev, { members, names, rotate: brains }, { kind: 'recovery', seed, pk: ed25519.getPublicKey(seed) }, t)
   const contentKeys: Record<string, Uint8Array> = {}
   for (const v of rotated) contentKeys[v] = newContentKey(random)
   return { roster, contentKeys }
@@ -259,13 +262,14 @@ async function runArgv($: EngineInterface, argv: string[]): Promise<string | nul
 }
 
 async function protectionOf($: EngineInterface): Promise<Protect> {
-  let os = ''
-  try {
-    os = String((await $.env.get('OS')) ?? '')
-  } catch {}
-  if (os === 'Windows_NT') return 'dpapi'
-  const u = await runArgv($, ['uname', '-s'])
-  return u !== null && u.trim() === 'Darwin' ? 'keychain' : 'none'
+  if (/^(?:[A-Za-z]:|[\\/]{2})/.test($.plugin.root)) return 'dpapi'
+  return (await runArgv($, ['uname', '-s']))?.trim() === 'Darwin' ? 'keychain' : 'none'
+}
+
+export const KEPT: Readonly<Record<Protect, string>> = {
+  dpapi: 'protected by Windows for your user (DPAPI)',
+  keychain: 'protected by the macOS Keychain',
+  none: 'in a plain file, because this system has no key store the plugin can use: any program running as you can read it',
 }
 
 async function identityPaths($: EngineInterface, org: string): Promise<string[]> {
@@ -288,69 +292,88 @@ async function kekFor($: EngineInterface, outer: { protect: Protect; kek: string
   return Uint8Array.from(out.trim().match(/../g)!.map((x) => parseInt(x, 16)))
 }
 
-export async function loadIdentity($: EngineInterface, org?: string): Promise<Identity | null> {
-  const dir = `${await dataDir($)}/sealed`
-  const paths = org ? await identityPaths($, org) : [`${dir}/identity.bin`]
-  for (const path of paths) {
-    let text: string
-    try {
-      if ((await $.fs.exists(path)) !== true) continue
-      text = String(await $.fs.read(path))
-    } catch {
-      continue
-    }
-    const tryOpen = async (o: string, d: string) => decodeIdentityFile(text, (outer) => kekFor($, outer, o, d))
-    let id: Identity | null = null
-    try {
-      const outer = JSON.parse(text)
-      if (outer.protect === 'keychain') {
-        const side = JSON.parse(String(await $.fs.read(`${path}.who`)))
-        id = await tryOpen(String(side.org), String(side.dev))
-      } else {
-        id = await tryOpen('', '')
-      }
-    } catch {
-      id = null
-    }
-    if (id && (!org || id.org === org)) return id
+async function openFile($: EngineInterface, path: string): Promise<{ id: Identity; protect: Protect; kek: Uint8Array } | null> {
+  try {
+    const text = String(await $.fs.read(path))
+    const { protect } = JSON.parse(text)
+    const who = protect === 'keychain' ? JSON.parse(String(await $.fs.read(`${path}.who`))) : {}
+    let kek!: Uint8Array
+    const id = await decodeIdentityFile(text, async (outer) => (kek = await kekFor($, outer, String(who.org), String(who.dev))))
+    return { id, protect, kek }
+  } catch {
+    return null
+  }
+}
+
+export async function storedIdentity($: EngineInterface, org: string): Promise<{ id: Identity; protect: Protect } | null> {
+  for (const path of await identityPaths($, org)) {
+    const got = await openFile($, path)
+    if (got?.id.org === org) return got
   }
   return null
+}
+
+export async function loadIdentity($: EngineInterface, org: string): Promise<Identity | null> {
+  return (await storedIdentity($, org))?.id ?? null
+}
+
+async function closeFolder($: EngineInterface, dir: string): Promise<string | null> {
+  await runArgv($, ['mkdir', '-p', dir])
+  return await runArgv($, ['chmod', '700', dir]) !== null ? null
+    : `Warning: ${dir}, the folder with the key of your company brain, could not be closed to other users of this computer (chmod 700 failed).`
+}
+
+async function writeIdentity($: EngineInterface, path: string, id: Identity, random: Random, plain?: Uint8Array): Promise<Protect> {
+  const protect = await protectionOf($)
+  let kek = plain ?? drawN(random, 32)
+  let field: string | null = null
+  if (protect === 'dpapi') {
+    const [key, blob] = (await runArgv($, ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', DPAPI_PROTECT]) ?? '').trim().split(' ')
+    if (!key || !blob) throw new Error('Windows did not protect the key: its data protection, DPAPI, is reached through PowerShell and gave no answer')
+    kek = strict32(key, 'kek')
+    field = blob
+  } else if (protect === 'keychain') {
+    if (await runArgv($, ['security', 'add-generic-password', '-U', '-s', KEYCHAIN_SERVICE, '-a', `${id.org}/${id.dev}`, '-w', hex(kek)]) === null) {
+      throw new Error('the macOS Keychain did not take the key; unlock it and try again')
+    }
+  } else field = b64Encode(kek)
+  const text = encodeIdentityFile(id, protect, kek, field, drawN(random, 12))
+  await decodeIdentityFile(text, (outer) => kekFor($, outer, id.org, id.dev))
+  if (protect !== 'dpapi') {
+    const open = await closeFolder($, path.slice(0, path.lastIndexOf('/')))
+    if (open) $.ui.log(open)
+  }
+  if (protect === 'keychain') await $.fs.write(`${path}.who`, canonical({ v: 1, org: id.org, dev: id.dev }))
+  await $.fs.write(path, text)
+  return protect
+}
+
+export async function protectStored($: EngineInterface, random: Random): Promise<string | null> {
+  const dir = `${await dataDir($)}/sealed`
+  const files = (await $.fs.list(dir).catch(() => [])) as { name: string }[]
+  let moved: Protect | null = null
+  for (const { name } of files) {
+    if (!/^identity(?:-[A-Za-z0-9_-]+)?\.bin$/.test(name)) continue
+    const path = `${dir}/${name}`
+    const got = await openFile($, path)
+    if (got?.protect !== 'none') continue
+    if (await protectionOf($) === 'none') return closeFolder($, dir)
+    try {
+      moved = await writeIdentity($, path, got.id, random, got.kek)
+    } catch (e) {
+      return `Warning: the key of your company brain is still in a plain file on this computer (${(e as Error).message}). The next session tries again.`
+    }
+  }
+  return moved && `The key of your company brain was in a plain file on this computer; it is now ${KEPT[moved]}. ` +
+    'Copies of the old file, for example in a backup of this computer, still hold it plainly: delete them.'
 }
 
 export async function saveIdentity($: EngineInterface, id: Identity, random: Random): Promise<Protect> {
   const [first, perOrg] = await identityPaths($, id.org)
   let path = first
   if ((await $.fs.exists(first)) === true) {
-    const there = await loadIdentity($, id.org)
-    if (there && there.org === id.org) throw new Error('identity exists')
+    if (await loadIdentity($, id.org) || (await $.fs.exists(perOrg)) === true) throw new Error('this computer already holds a key for this company')
     path = perOrg
-    if ((await $.fs.exists(perOrg)) === true) throw new Error('identity exists')
   }
-  let protect = await protectionOf($)
-  let kek: Uint8Array | null = null
-  let field: string | null = null
-  if (protect === 'dpapi') {
-    const out = await runArgv($, ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', DPAPI_PROTECT])
-    const parts = out === null ? [] : out.trim().split(' ')
-    try {
-      if (parts.length !== 2) throw new Error('dpapi')
-      kek = strict32(parts[0], 'kek')
-      field = parts[1]
-    } catch {
-      protect = 'none'
-    }
-  } else if (protect === 'keychain') {
-    kek = drawN(random, 32)
-    const ok = await runArgv($, ['security', 'add-generic-password', '-U', '-s', KEYCHAIN_SERVICE, '-a', `${id.org}/${id.dev}`, '-w', hex(kek)])
-    if (ok === null) protect = 'none'
-    field = null
-  }
-  if (protect === 'none') {
-    kek = drawN(random, 32)
-    field = b64Encode(kek)
-  }
-  const text = encodeIdentityFile(id, protect, kek as Uint8Array, field, drawN(random, 12))
-  if (protect === 'keychain') await $.fs.write(`${path}.who`, canonical({ v: 1, org: id.org, dev: id.dev }))
-  await $.fs.write(path, text)
-  return protect
+  return writeIdentity($, path, id, random)
 }

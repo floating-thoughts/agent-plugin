@@ -19,7 +19,7 @@ export const TYPE_WORDS = [
   'deep-review', 'tests', 'merge',
 ]
 const BY_LENGTH = [...TYPE_WORDS].sort((a, b) => b.length - a.length)
-const MODEL_ID = /^claude-[a-z0-9.-]{1,60}\n?$/
+const MODEL_ID = /^(?:claude|gpt)-[a-z0-9.-]{1,60}\n?$/
 
 type Obj = Record<string, any>
 export type Prices = Obj
@@ -67,8 +67,15 @@ export function unpricedNote(models: readonly string[] | null | undefined): stri
   return `No price is known for ${list.join(', ')}: ${list.length === 1 ? 'its' : 'their'} usage counts as $0.`
 }
 
+export const isGpt = (model: string, prices: Prices): boolean => Object.hasOwn(prices?.openai ?? {}, bare(model))
+
 export function priceOf(model: string, prompt: number, prices: Prices): Counts | null {
   const name = bare(model || '')
+  if (isGpt(name, prices)) {
+    let r: Obj = prices.openai[name]
+    for (const tier of r.long_context ?? []) if (prompt > tier.over) r = tier
+    return { input: r.input, output: r.output, cacheRead: r.cached_input ?? r.input, cacheWrite5m: r.cache_write_30m ?? r.input, cacheWrite1h: r.cache_write_12h ?? r.input }
+  }
   const listed = (prices.models ?? []).find((row: Obj) => matches(name, row.prefix))
   const row = listed ?? familyRow(name, prices)
   if (!row) return null

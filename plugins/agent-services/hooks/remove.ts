@@ -4,6 +4,9 @@ export const UNINSTALL_COMMAND = 'claude plugin uninstall agent-services@agent-p
 export const REMOVE_MAX_FILES = 5000
 export const REMOVE_MAX_DEPTH = 6
 
+const TOOL_DIRS = ['codex']
+const SHARED = ['backups', 'services/device.json']
+
 export type RemoveFs = {
   list(path: string): Promise<readonly { name: string; kind?: string }[]>
   write(path: string, text: string): Promise<void>
@@ -46,7 +49,7 @@ export function removedMarker(dataDir: string): string {
   return `${dataDir.replace(/[\\/]+$/, '')}/REMOVED`
 }
 
-type Found = { files: string[]; seen: Set<string>; over: number; deep: Set<string> }
+type Found = { files: string[]; seen: Set<string>; over: number; deep: Set<string>; keep: Set<string> }
 
 async function walk(fs: RemoveFs, dir: string, depth: number, out: Found, newestFirst = false): Promise<void> {
   if (out.over >= REMOVE_MAX_FILES) return
@@ -64,6 +67,7 @@ async function walk(fs: RemoveFs, dir: string, depth: number, out: Found, newest
   for (const e of entries) {
     if (out.over >= REMOVE_MAX_FILES) return
     const p = `${dir}/${e.name}`
+    if (out.keep.has(p)) continue
     if (e.kind === 'dir') await walk(fs, p, depth + 1, out, newestFirst)
     else if (!out.seen.has(p)) {
       out.seen.add(p)
@@ -99,7 +103,11 @@ export async function removeAll(d: RemoveDeps): Promise<string> {
   }
   if (!d.fs) lines.push('Local files: this session cannot reach them; delete these folders yourself: ' + dirs.join(', '))
   else {
-    const found: Found = { files: [], seen: new Set(), over: 0, deep: new Set() }
+    const found: Found = { files: [], seen: new Set(), over: 0, deep: new Set(), keep: new Set() }
+    for (const dir of dirs) {
+      const tools = (await d.fs.list(dir).catch(() => [])).filter((e) => e.kind === 'dir' && TOOL_DIRS.includes(e.name)).map((e) => e.name)
+      if (tools.length) for (const name of [...tools, ...SHARED]) found.keep.add(`${dir}/${name}`)
+    }
     for (const dir of dirs) await walk(d.fs, `${dir}/services/outbox`, 2, found, true)
     for (const dir of dirs) await walk(d.fs, dir, 0, found)
     const files = found.files
@@ -116,7 +124,7 @@ export async function removeAll(d: RemoveDeps): Promise<string> {
     lines.push(
       `Local files: emptied ${emptied} file${emptied === 1 ? '' : 's'} (overwritten with nothing: Claude Code gives ` +
         'plugins no way to delete a file) in ' + (dirs.length ? dirs.join(' and ') : 'no folder') + '. ' +
-        'You can delete these folders yourself.' +
+        (found.keep.size ? `Kept for the agent-services plugin of another tool: ${[...found.keep].join(', ')}.` : 'You can delete these folders yourself.') +
         (left.length ? ` ${left.length} could not be emptied, for example ${left[0]}.` : '') +
         (found.over ? ` Only ${REMOVE_MAX_FILES} files are emptied in one run (the request log first): ${found.over}` +
           `${found.over >= REMOVE_MAX_FILES ? ' or more' : ''} were left as they were; delete the folders yourself.` : '') +

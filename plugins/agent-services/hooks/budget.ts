@@ -206,7 +206,7 @@ export function cycleRefusal(ancestor: string, self: boolean, title: string | nu
 export const deferText = (): string | undefined => txt('defer')
 
 export function deferredNote(d: { job: Pick<Job, 'id' | 'title'>; rule: string; tool: string }): string | null {
-  return txt('deferred_note', { job: d.job.id, title: oneLine(d.job.title || '(no title)', 80), rule: d.rule.replace(/_/g, ' '), tool: oneLine(d.tool, 60) }) ?? null
+  return txt('deferred_note', { job: d.job.id, title: oneLine(d.job.title || '(no title)', 80), rule: d.rule.replace(/_/g, ' '), tool: `one ${oneLine(d.tool, 60)} call; the job goes on` }) ?? null
 }
 
 

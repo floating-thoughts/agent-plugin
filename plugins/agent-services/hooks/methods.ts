@@ -1,5 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import { canAsk } from './choice'
+import { runsIn } from './core'
 import { sha256Hex, utf8 } from './e2e'
 import { dataDir, engineDirs, readTextOf } from './engine_env'
 import { showable } from './review'
@@ -256,7 +257,7 @@ async function served(r: MethodsRuntime): Promise<string | null> {
 }
 
 async function servedVersioned(r: MethodsRuntime, freshServed = false): Promise<{ text: string | null; version: string }> {
-  const ask = (phase: string) => r.core.ask('lesson_lookup', { role: 'auto', phase }, { session: r.session, harness: 'claude-code', freshServed })
+  const ask = (phase: string) => r.core.ask('lesson_lookup', { role: runsIn.role, phase }, { session: r.session, harness: runsIn.harness, freshServed })
   const answers = await Promise.all(METHODS_PHASES.map((p) => ask(p).catch(() => null)))
   const v = answers.find((a) => isObj(a) && typeof a.version === 'string' && a.version)
   const version = v ? String((v as Obj).version) : ''
@@ -567,6 +568,11 @@ export async function lastChangeDiff(diff: (a: string, b: string) => string): Pr
   }
 }
 
+export async function wentBack(): Promise<boolean> {
+  const log = await levelStore?.get(METHODS_AUTO_LOG_KEY).catch(() => null)
+  return Array.isArray(log) && log.at(-1)?.by === 'revert'
+}
+
 export async function methodsNotes($: EngineInterface): Promise<{ pending: boolean; refused: string | null; taken: string | null }> {
   const due = { pending: false, refused: autoRefused, taken: null as string | null }
   try {
@@ -616,7 +622,7 @@ export const SEEN_FILE = 'methods.seen.md'
 export const PREVIOUS_FILE = 'methods.previous.md'
 
 export const methodsUpdatedText = (version: string): string =>
-  `agent-services working methods were updated to ${version}. Ask Claude what changed.`
+  `agent-services working methods were updated to ${version}. Ask Claude for "agent-services methods diff" to see what changed.`
 
 type SeenStore = { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void> }
 

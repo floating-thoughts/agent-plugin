@@ -8,7 +8,7 @@ import { toolInput } from './tools'
 import { overheadTokens, runSaving, savingText } from './local_savings'
 import { PRICES } from './prices'
 import { routingLevel } from './routing_level'
-import { collect } from './transcripts'
+import { collect, type Entry } from './transcripts'
 import { readPlan } from './plan_file'
 
 type Obj = Record<string, any>
@@ -322,6 +322,8 @@ export function redlineRefusal(week: Week, isModule: boolean, plan: string | nul
   return null
 }
 
+export const sameReset = (a: unknown, b: string): boolean => a === b || Math.abs(Date.parse(String(a)) - Date.parse(b)) < 3_600_000
+
 export async function redlineOverride($: EngineInterface, text: unknown): Promise<void> {
   try {
     const r = part('redline')
@@ -517,7 +519,7 @@ export async function spawnGate($: EngineInterface, e: Obj, rt?: Ready, redlineO
       const held = heldPlan().week
       const week = live && !expired(live, Date.now()) ? live : held && !expired(held, Date.now()) ? held : null
       let refusal = redlineRefusal(week, isModuleSpawn(e.description, e.parentAgentId), await claudePlan($))
-      if (refusal && week?.resets_at && (await engineStore($).get('redline_override')) === week.resets_at) refusal = null
+      if (refusal && week?.resets_at && sameReset(await engineStore($).get('redline_override'), week.resets_at)) refusal = null
       if (refusal) {
         try {
           $.ui.toast(refusal)
@@ -566,14 +568,14 @@ async function agentTranscript($: EngineInterface, agentId: string): Promise<str
   return null
 }
 
-async function savingLine($: EngineInterface, agentId: string, rt?: Ready): Promise<void> {
+export async function savingLine($: EngineInterface, agentId: string, rt?: Ready, run?: { entries: Entry[]; main: string | null }): Promise<void> {
   try {
     if (!agentId || !(await signedIn(rt)) || (await routingLevel(engineStore($))) === 'off') return
-    const text = await agentTranscript($, agentId)
+    const text = run ? '' : await agentTranscript($, agentId)
     if (text === null) return
-    const main = String((await Promise.resolve($.session.model()).catch(() => '')) || '') || null
+    const main = run ? run.main : String((await Promise.resolve($.session.model()).catch(() => '')) || '') || null
     const methods = await readTextOf($)(`${await dataDir($)}/methods.md`)
-    const line = savingText(runSaving(collect([{ rel: 'subagents/agent.jsonl', text }]).values(), main, PRICES, overheadTokens(methods)))
+    const line = savingText(runSaving(run?.entries ?? collect([{ rel: 'subagents/agent.jsonl', text }]).values(), main, PRICES, overheadTokens(methods)))
     if (line) $.ui.log(line)
   } catch {}
 }

@@ -6,7 +6,6 @@ import { jobOpen, jobText, listJobs, upsertJob, JOBS_FILE, type Job } from './jo
 import { oneLine } from './placeholders'
 import { relNum, relText } from './reliability'
 import { NOTE_PREFIX, SUGGESTION_PREFIX } from './review'
-import { onceKey } from './quiet'
 import { overrideLets } from './override'
 import { signedIn, spellPath } from './subagents'
 import { projectDir } from './task_state_io'
@@ -279,11 +278,14 @@ export type SpawnPlan = {
   note: string | null
 }
 
-export function spawnPlan(e: Obj, refuse: boolean = num('BRIEF_REFUSE') === 1, fresh: (part: string) => boolean = () => true): SpawnPlan {
+export function spawnPlan(e: Obj, refuse: boolean = num('BRIEF_REFUSE') === 1, fresh: (part: string) => boolean = () => true, root: string | null = null): SpawnPlan {
   const contract = contractSpawn(e)
   const body = briefBody(e?.prompt)
   const writer = isWriterType(e?.subagentType)
-  const { globs, dropped } = ownsOf(body)
+  const found = ownsOf(body)
+  const inside = (g: string) => root === null || claimGlob(g, root) !== null
+  const globs = found.globs.filter(inside)
+  const dropped = [...found.dropped, ...found.globs.filter((g) => !inside(g)).map((glob) => ({ glob, why: 'outside the project' }))]
   const check = checkOf(body)
   const missing = contract ? missingParts(`${typeof e?.description === 'string' ? e.description : ''}\n${body}`, writer) : []
   const notes: (string | undefined)[] = []
@@ -323,10 +325,8 @@ let told = new Set<string>()
 let ledgerLock: Promise<unknown> = Promise.resolve()
 let claimsHeld = new Map<string, { owns: string[]; title: string; session: string }>()
 let noToolsHeld = new Map<string, NoTool[]>()
-let onceGen = 0
 
 export function resetOwnershipForTest(): void {
-  onceGen++
   parentOf = new Map<string, string | null>()
   notesByCall = new Map<string, string[]>()
   told = new Set<string>()
@@ -427,20 +427,30 @@ async function recordClaims($: EngineInterface, e: Obj, id: string, plan: SpawnP
 
 export async function ownershipSpawn($: EngineInterface, e: Obj, next: (e: Obj) => Promise<any>, rt?: Ready): Promise<any> {
   let plan: SpawnPlan | null = null
+  let root: string | null = null
   const k = cfg()
   try {
-    if (k && isObj(e) && (await signedIn(rt))) plan = spawnPlan(e, k.refuse)
+    if (k && isObj(e) && (await signedIn(rt))) plan = spawnPlan(e, k.refuse, undefined, root = await projectDir($))
   } catch {
     plan = null
   }
   if (plan?.refusal && !overrideLets(false)) return { deny: plan.refusal }
+  const marked: string[] = []
+  const first = (p: string): boolean => !told.has(`lacks\n${p}`) && !!told.add(`lacks\n${p}`) && !!marked.push(p)
+  let note: string | null = null
+  try {
+    if (plan && k) noteFor(e.tool_use_id, note = plan.missing.length ? spawnPlan(e, k.refuse, first, root).note : plan.note)
+  } catch {}
   const spawned = await next(e)
   if (!plan || !k) return spawned
   try {
     const id = isObj(spawned) && typeof spawned.agentId === 'string' && spawned.agentId ? spawned.agentId : null
-    if (id === null) return spawned
+    if (id === null) {
+      if (notesByCall.has(e.tool_use_id)) notesByCall.set(e.tool_use_id, notesByCall.get(e.tool_use_id)!.filter((n) => n !== note))
+      for (const p of marked) told.delete(`lacks\n${p}`)
+      return spawned
+    }
     if (!e.resume) parentOf.set(id, typeof e.parentAgentId === 'string' && e.parentAgentId ? e.parentAgentId : null)
-    noteFor(e.tool_use_id, plan.missing.length ? spawnPlan(e, k.refuse, (p) => onceKey(`brief_lacks.${onceGen}.${p}`)).note : plan.note)
     if (plan.noTools.length) {
       if (noToolsHeld.size >= k.toldMax) noToolsHeld = new Map()
       noToolsHeld.set(id, plan.noTools)
@@ -451,9 +461,7 @@ export async function ownershipSpawn($: EngineInterface, e: Obj, next: (e: Obj) 
       claimsHeld.set(id, { owns: [...plan.owns], title: jobText(e.description ?? '', 120), session: await sessionId($) })
     }
     await recordClaims($, e, id, plan, k.tries)
-    if (!plan.owns.length) return spawned
-    const root = await projectDir($)
-    if (root === null) return spawned
+    if (!plan.owns.length || root === null) return spawned
     const hits = overlapsWith(id, plan.owns, await listJobs($), root, relatedBy(parentOf, k.ancestry))
     noteFor(e.tool_use_id, overlapNote(id, hits))
   } catch {}
@@ -560,9 +568,15 @@ export function noToolsArgs(tool: string, input: Obj): string[] {
     .filter((v): v is string => typeof v === 'string' && v.length > 0)
 }
 
+const CODEX_NAMES: Readonly<Record<string, readonly string[]>> = {
+  Edit: ['apply_patch'], Write: ['apply_patch'], Bash: ['exec_command'], PowerShell: ['exec_command'],
+  Agent: ['spawn_agent'], SendMessage: ['followup_task', 'send_input'], TaskStop: ['interrupt_agent', 'close_agent'],
+}
+
 export function noToolsHit(rules: readonly NoTool[], tool: string, input: Obj): string | null {
+  const names = [tool, ...(CODEX_NAMES[tool] ?? []), ...(tool.startsWith('mcp__') ? [tool.replace(/-/g, '_')] : [])]
   for (const r of rules) {
-    if (!noToolsMatch(r.tool, tool)) continue
+    if (!names.some((n) => noToolsMatch(r.tool, n))) continue
     if (r.arg === null) return r.tool
     if (noToolsArgs(tool, input).some((v) => noToolsMatch(r.arg!, v))) return `${r.tool}(${r.arg})`
   }

@@ -3,6 +3,7 @@ import { ensureAgentIgnore } from './agent_files'
 import { dataDir } from './engine_env'
 import { appendLines, applyOp, capState, decisionLine, emptyState, isFileOp, isWriteOp, lessonParagraph, mergeStates, parseTaskState, planEdit, recoverPlaceholders, renderMarkdown, resumeNote, type FileEdit, type OpCtx, type TaskState } from './task_state'
 import { isAbsPath, normPath, normpath } from './paths'
+import { readPlan } from './plan_file'
 import { NOTE_PREFIX } from './review'
 import { silence as quietSilence } from './quiet'
 
@@ -11,6 +12,11 @@ type Raw = { kind: 'absent' } | { kind: 'error' } | { kind: 'big' } | { kind: 't
 
 const slashed = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '')
 const iso = (ms: number): string => new Date(ms).toISOString()
+
+export function localDate(ms: number): string {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
 const NO_PROJECT = 'No project folder was found (the session\'s folder could not be read); nothing was written. Open the session in a project folder, or add agent-state.md to one.'
 
 export type Refusal = { dir: string; kind: 'home' | 'temp' | 'root' }
@@ -373,7 +379,7 @@ export async function silenceHere($: EngineInterface, input: unknown, mask: Mask
   }
 }
 
-export type TaskTap = (ev: { op: string; input: unknown; line?: string; dir?: string | null }) => void
+export type TaskTap = (ev: { op: string; input: unknown; line?: string; dir?: string | null }) => string
 let taskTap: TaskTap | null = null
 
 export function setTaskTap(f: TaskTap | null): void {
@@ -384,10 +390,20 @@ export function taskTapSet(): boolean {
   return taskTap !== null
 }
 
-const tap = (ev: Parameters<TaskTap>[0]): void => {
+const tap = (ev: Parameters<TaskTap>[0]): string => {
   try {
-    taskTap?.(ev)
-  } catch {}
+    return taskTap?.(ev) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+async function planLine($: EngineInterface): Promise<string> {
+  const plan = await readPlan($, [])
+  if (!plan) return ''
+  const steps: { id: string; status?: string }[] = JSON.parse(plan.text).steps
+  const open = steps.filter((s) => s.status !== 'done').map((s) => s.id)
+  return ` The plan is in ${plan.file}: ${steps.length} step${steps.length === 1 ? '' : 's'}, ${open.length ? `open: ${open.slice(0, 20).join(', ')}` : 'all done'}.`
 }
 
 export async function taskStateOp(
@@ -404,8 +420,10 @@ export async function taskStateOp(
       if (i.op !== 'read') return applyOp(emptyState(ctx.now), i, ctx).answer
       const got = await loadTaskState($, { start: opts.start })
       if (!got.state && got.refused) return await noProjectNote($, opts.start, 'read')
-      if (!got.state) return got.error ? `The task state could not be read (${got.error}).` : `No task state is recorded for this project yet${got.dir ? ` (${taskStatePaths(got.dir).json})` : ''}.`
-      return resumeNote(got.state, { mdPath: taskStatePaths(got.dir!).md }) || 'No open items in the task state.'
+      if (!got.state) return got.error ? `The task state could not be read (${got.error}).` : `No task state is recorded for this project yet${got.dir ? ` (${taskStatePaths(got.dir).json})` : ''}.${await planLine($)}`
+      const plan = await planLine($)
+      const items = resumeNote(got.state, { mdPath: taskStatePaths(got.dir!).md })
+      return items || / open: /.test(plan) ? `${items || 'No open items in the task state beside the plan.'}${plan}` : `No open items in the task state.${plan}`
     }
     if (opts.subagent) return applyOp(emptyState(ctx.now), i, ctx).answer
     const held = await silenceHere($, i, opts.mask, opts.start)
@@ -530,7 +548,7 @@ export async function projectFileOp(
   try {
     const dir = await projectWriteDir($, opts.start)
     if (!dir) return { answer: await noProjectNote($, opts.start), ran: false, dir: null }
-    const date = iso(opts.now ?? Date.now()).slice(0, 10)
+    const date = localDate(opts.now ?? Date.now())
     const op = String(input.op ?? '')
     if (op.startsWith('plan_')) {
       const r = await writeChecked($, `${dir}/agent-state.md`, (old) => planEdit(old, input, opts.mask))
@@ -541,14 +559,14 @@ export async function projectFileOp(
       if ('refuse' in made) return { answer: made.refuse, ran: false, dir }
       const path = await decisionsFile($, dir)
       const r = await writeChecked($, path, (old) => ({ text: appendLines(old, [made.line], false, ['# Decisions']), answer: `Appended to ${path.split('/').pop()}: ${made.line}` }), { append: true })
-      if (r.wrote) tap({ op: 'decide', input, line: made.line, dir })
-      return { answer: r.answer, ran: r.wrote, dir }
+      const more = r.wrote ? tap({ op: 'decide', input, line: made.line, dir }) : ''
+      return { answer: r.answer + more, ran: r.wrote, dir }
     }
     const made = lessonParagraph(input, date, opts.mask)
     if ('refuse' in made) return { answer: made.refuse, ran: false, dir }
     const r = await writeChecked($, `${dir}/.agent/lessons.md`, (old) => ({ text: appendLines(old, [made.line], true), answer: `Appended to .agent/lessons.md: ${made.line}` }), { append: true })
-    if (r.wrote) tap({ op: 'lesson', input, line: made.line, dir })
-    return { answer: r.answer, ran: r.wrote, dir }
+    const more = r.wrote ? tap({ op: 'lesson', input, line: made.line, dir }) : ''
+    return { answer: r.answer + more, ran: r.wrote, dir }
   } catch (err) {
     return { answer: `The project file could not be written (${errorBrief(err, opts.mask)}); carry on without it.`, ran: false, dir: null }
   }

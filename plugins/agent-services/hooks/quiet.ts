@@ -93,7 +93,7 @@ export function silence(subject: string, reason: string): void {
 }
 
 export function isSilencedHere(subject: string): boolean {
-  return ok(subject) && silences.has(subject)
+  return ok(subject) && (silences.has(subject) || silences.has(subject.replace(/^(?:task|agent):/, '')))
 }
 
 export function silenceReason(subject: string): string | null {

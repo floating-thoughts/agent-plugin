@@ -26,6 +26,7 @@ export type CompactStart = {
   compact_usd: number | null
 }
 type CompactRow = { start: CompactStart | null; models: string[]; steps: [number, number][] }
+export type RunUsage = { input: number; output: number; cache_read: number; cache_write: number }
 type RouteRow = [number, number, number, number, number]
 export type DayRecord = {
   v: 1
@@ -167,25 +168,27 @@ export class Counters {
     await this.write(OPEN_PREFIX + k, ref === null ? undefined : { ref, ts: this.clock() })
   }
 
-  async route(session: string, model: string, u: { input: number; output: number; cache_read: number; cache_write: number },
-    mainModel: string | null = null): Promise<void> {
+  async route(session: string, model: string, u: RunUsage, mainModel: string | null = null, requests: RunUsage[] = [u]): Promise<void> {
     needStr(session, 'session')
     needStr(model, 'model')
-    for (const n of ['input', 'output', 'cache_read', 'cache_write'] as const) needCount(u[n], n)
-    const long = this.isLong(model, u.input + u.cache_read + u.cache_write)
+    for (const q of requests) for (const n of ['input', 'output', 'cache_read', 'cache_write'] as const) needCount(q[n], n)
     const main = typeof mainModel === 'string' && mainModel && !mainModel.includes('\t') ? '\t' + mainModel : ''
     await this.change(session, (r) => {
-      const k = model + '\t' + (long ? '1' : '0') + main
-      let row = r.route[k]
-      if (!row) {
-        if (Object.keys(r.route).length >= MAX_ROUTE_ROWS) return
-        r.route[k] = row = [0, 0, 0, 0, 0]
+      let run = 1
+      for (const q of requests) {
+        const k = model + '\t' + (this.isLong(model, q.input + q.cache_read + q.cache_write) ? '1' : '0') + main
+        let row = r.route[k]
+        if (!row) {
+          if (Object.keys(r.route).length >= MAX_ROUTE_ROWS) continue
+          r.route[k] = row = [0, 0, 0, 0, 0]
+        }
+        row[0] += run
+        run = 0
+        row[1] += q.input
+        row[2] += q.output
+        row[3] += q.cache_read
+        row[4] += q.cache_write
       }
-      row[0] += 1
-      row[1] += u.input
-      row[2] += u.output
-      row[3] += u.cache_read
-      row[4] += u.cache_write
     })
   }
 

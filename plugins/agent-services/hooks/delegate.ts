@@ -55,8 +55,9 @@ function allText(v: unknown, depth = 0): string {
   return (Array.isArray(v) ? v : Object.values(v)).map((x) => allText(x, depth + 1)).filter((t) => t.trim()).join('\n')
 }
 
-function failureKey(tool: string, result: unknown): string | null {
-  const lines = allText(result).slice(-20000).split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+function failureKey(tool: string, result: unknown, command: string): string | null {
+  const said = allText(result).slice(-20000).split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^exit code:? -?\d+$/i.test(l))
+  const lines = said.length ? said : [command.trim()].filter(Boolean)
   if (!lines.length) return null
   const errors = lines.filter((l) => /error|fail|exception|traceback|fatal|panic|denied|refused|not found|cannot|assert/i.test(l))
   const sig = (errors.length ? errors.slice(-4) : lines.slice(-3)).map((l) => l.slice(0, 200).replace(/\d+/g, '#'))
@@ -94,7 +95,7 @@ export function delegateAfter(e: Obj, done: Obj): Obj {
     if (tool === 'Bash' || tool === 'PowerShell') c.shell_kchars = Math.max(c.shell_kchars, k)
     if (tool === 'Read') c.read_kchars = Math.max(c.read_kchars, k)
     if (done.isError === true) {
-      const key = failureKey(tool, done.result)
+      const key = failureKey(tool, done.result, String((isObj(e.input) ? e.input : e).command ?? ''))
       if (key) {
         if (failures.size >= 500) failures.clear()
         const seen = failures.get(key)

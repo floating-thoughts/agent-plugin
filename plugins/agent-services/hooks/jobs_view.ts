@@ -342,7 +342,11 @@ export async function jobsCommand($: EngineInterface, rest: string[]): Promise<s
     const all = words.length === 1 && words[0] === 'all'
     if (words.length && !all) return 'Usage: jobs [all]'
     const now = Number(await Promise.resolve($.clock.now()).catch(() => Date.now()))
-    const jobs = await listJobs($)
+    const { path, ok, jobs } = await readJobs($)
+    if (!ok && path && await $.fs.read(path).then(() => true, () => false)) {
+      return `The job ledger (${JOBS_FILE}) is there but cannot be used: it is damaged or from a newer version, so its jobs are not ` +
+        'listed. A damaged file is set aside as jobs.bad-<time>.json when the next job is recorded, and the rows that can still be read are kept.'
+    }
     const view = jobsTable(jobs, now, { all })
     const tasks = (await loadTaskState($)).state?.tasks ?? null
     const ready = readyText(readyQueue(await readSteps($), tasks, jobs))

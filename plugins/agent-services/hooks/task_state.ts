@@ -1,6 +1,6 @@
 import { idParts } from './placeholders'
 import { applyAsk, askFieldsOf, askInputSchema } from './inbox'
-import { planSteps, type PlanStep } from './plan_file'
+import { planSteps, underLabel, type PlanStep } from './plan_file'
 import { relText } from './reliability'
 
 export type TaskStatus = 'todo' | 'running' | 'waiting_user' | 'waiting_agent' | 'delivered' | 'dropped'
@@ -616,7 +616,9 @@ function stepParts(line: string): string[] | null {
   return /^(\s*(?:[-*+]|\d{1,3}[.)]) +\[)([ xX~])(\] +)([A-Za-z0-9][\w.-]{0,39}) *: *(.*)$/.exec(line)
 }
 
-function sectionsOf(lines: string[]): { goal: [number, number] | null; plan: [number, number] | null; inPlan: boolean[] } {
+function sectionsOf(lines: string[]): { goal: [number, number] | null; plan: [number, number] | null; named: [number, number] | null; inPlan: boolean[] } {
+  const byName = underLabel()
+  let named: [number, number] | null = null
   const out: { goal: [number, number] | null; plan: [number, number] | null; inPlan: boolean[] } = { goal: null, plan: null, inPlan: [] }
   let open: 'goal' | 'plan' | null = null
   let plan = false
@@ -626,16 +628,19 @@ function sectionsOf(lines: string[]): { goal: [number, number] | null; plan: [nu
       if (open) out[open]![1] = i
       open = null
       const t = h.level > 1 ? h.title.toLowerCase() : ''
-      const kind = /^goals?\b/.test(t) ? 'goal' : /^plan\b/.test(t) ? 'plan' : null
+      const kind = /^goals?\b/.test(t) ? 'goal' : /^(?:plan|steps)\b/.test(t) ? 'plan' : null
       plan = kind === 'plan'
       if (kind && !out[kind]) {
         out[kind] = [i, lines.length]
         open = kind
       }
     }
-    out.inPlan.push(plan && !h)
+    const under = lines[i]!.length <= 500 && byName(lines[i]!, !!h && h.level <= 3)
+    if (under && !named) named = [i - 1, i]
+    if (under && named![1] === i) named![1] = i + 1
+    out.inPlan.push((plan || under) && !h)
   }
-  return out
+  return { ...out, named: out.plan ? null : named }
 }
 
 function gateFacts(text: string): { phase: 'planning' | 'running'; goal: string } {
@@ -675,6 +680,15 @@ export function planSummary(text: string | null): string {
   return `Plan in agent-state.md (${done.size} of ${steps.length} done):\n${rows.join('\n')}${more}`
 }
 
+function phaseRunning(lines: readonly string[]): string[] {
+  const first = lines.findIndex((l) => l.length <= 500 && l.trim() !== '')
+  if (first >= 0 && /^\s*\uFEFF?\s*phase\s*:/i.test(lines[first]!)) {
+    return lines.map((l, k) => (k === first ? `${/^\uFEFF/.test(l) ? '\uFEFF' : ''}phase: running` : l))
+  }
+  const goal = lines.findIndex((l) => /^\s{0,3}##/.test(l))
+  return ['phase: running', '', ...lines.filter((l, k) => k > goal && goal >= 0 || !/^\s*phase\s*:\s*planning\s*$/i.test(l))]
+}
+
 export function planEdit(text: string | null, input: unknown, mask: (t: string) => string): FileEdit {
   const i: Obj = isObj(input) ? input : {}
   const op = String(i.op ?? '')
@@ -711,6 +725,7 @@ export function planEdit(text: string | null, input: unknown, mask: (t: string) 
     const id = oneLine(i.id)
     if (!/^[A-Za-z0-9][\w.-]{0,39}$/.test(id)) return { refuse: 'plan_add needs an id of letters, digits, dot, dash or underscore (at most 40), e.g. t1.' }
     const old = steps.find((s) => s.id === id)
+    if (old?.status === 'done') return { refuse: `Not written: step ${id} is already done. Give new work an id of its own; to open this step again, use plan_set with step_status todo first.` }
     if (oneLine(i.text).length > 400) return { refuse: 'Not written: a step is at most 400 characters; shorten it or split it into two steps.' }
     const body = (i.text === undefined || i.text === null ? '' : m(i.text, 400)) || old?.text || ''
     if (!body) return { refuse: 'plan_add needs the step as `text`.' }
@@ -743,13 +758,14 @@ export function planEdit(text: string | null, input: unknown, mask: (t: string) 
       next[at] = `${g[1]}${g[2]}${g[3]}${id}: ${body}${groups}`
     } else {
       const line = `- [ ] ${id}: ${body}${groups}`
-      if (sec.plan) {
+      const into = sec.plan ?? sec.named
+      if (into) {
         let last = -1
-        for (let k = sec.plan[0] + 1; k < sec.plan[1]; k++) if (/^\s*(?:[-*+]|\d{1,3}[.)]) +\S/.test(lines[k]!)) last = k
+        for (let k = into[0] + 1; k < into[1]; k++) if (/^\s*(?:[-*+]|\d{1,3}[.)]) +\S/.test(lines[k]!)) last = k
         if (last >= 0) next = [...lines.slice(0, last + 1), line, ...lines.slice(last + 1)]
         else {
-          const rest = trimLead(lines.slice(sec.plan[0] + 1))
-          next = [...lines.slice(0, sec.plan[0] + 1), '', line, ...(rest.length ? ['', ...rest] : [])]
+          const rest = trimLead(lines.slice(into[0] + 1))
+          next = [...lines.slice(0, into[0] + 1), '', line, ...(rest.length ? ['', ...rest] : [])]
         }
       } else {
         const before = [...lines]
@@ -783,7 +799,9 @@ export function planEdit(text: string | null, input: unknown, mask: (t: string) 
     const same = !!back && back.status === want && (back.evidence ?? '') === ev && back.text === old.text && back.deps.join(' ') === old.deps.join(' ') && (back.owns ?? []).join(' ') === (old.owns ?? []).join(' ')
     if (!same) return { refuse: 'Not written: the step line would not read back as given; check its line in agent-state.md.' }
     const hint = want === 'done' && !ev ? ' It carries no evidence; give evidence (a command and its result) where the steps table asks for it.' : ''
-    return ok(out, `Step ${id} marked ${want}.${hint}`)
+    const facts = gateFacts(out)
+    const begun = want !== 'todo' && facts.phase !== 'running' && facts.goal ? phaseRunning(next) : null
+    return ok(begun ? join(begun) : out, `Step ${id} marked ${want}.${hint}${begun ? ' The plan now says phase: running.' : ''}`)
   }
 
   if (op === 'plan_run') {
@@ -791,11 +809,7 @@ export function planEdit(text: string | null, input: unknown, mask: (t: string) 
     const missing = [!facts.goal ? 'a goal (plan_goal)' : '', !steps.length ? 'a step (plan_add)' : ''].filter(Boolean)
     if (missing.length) return { refuse: `Not running yet: agent-state.md needs ${missing.join(' and ')} first.` }
     if (facts.phase === 'running') return ok(src, 'agent-state.md already says phase: running.')
-    const first = lines.findIndex((l) => l.length <= 500 && l.trim() !== '')
-    const next = [...lines]
-    if (first >= 0 && /^\s*\uFEFF?\s*phase\s*:/i.test(lines[first]!)) next[first] = `${/^\uFEFF/.test(lines[first]!) ? '\uFEFF' : ''}phase: running`
-    else next.unshift('phase: running', '')
-    const out = join(next)
+    const out = join(phaseRunning(lines))
     if (gateFacts(out).phase !== 'running') return { refuse: 'Not written: the first line would not read as phase: running.' }
     return ok(out, 'agent-state.md now says phase: running.')
   }
@@ -876,7 +890,7 @@ export function deliveryDraft(f: DeliveryFacts): string {
     L.push(t('run', { kind: r.kind, program: clip(oneLine(r.program), 40), subagent: r.subagent ? t('run_subagent') : '',
       outcome: r.ok === true ? t('run_passed') : r.ok === false ? t('run_failed') : t('run_unknown'), at: r.at }))
   }
-  if (f.editedAfterGreen) L.push(t('edited'))
+  if (f.editedAfterGreen) L.push(t(f.runs.some((r) => r.kind === 'test') ? 'edited' : 'untested'))
   if (f.unrun.length) L.push(t('unrun', { kinds: f.unrun.join(', ') }))
   L.push(t('decisions_head', { since: f.since ? t('since', { date: f.since }) : t('since_today') }))
   if (!f.decisions.length) L.push(t('no_decisions'))

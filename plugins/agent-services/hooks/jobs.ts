@@ -1,6 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 import { ensureAgentIgnore } from './agent_files'
 import { CHECK_MAX } from './brief_check'
+import { programWords } from './cmdguard'
 import { redact } from './redact'
 import { receiptResolved } from './receipt'
 import { finishedFromList, finishedFromNotification, finishedFromSpawn, isFinished, markFinished, markLive } from './quiet'
@@ -495,8 +496,8 @@ const textOf = (done: Obj): string => {
 }
 
 function programOf(command: unknown): string {
-  const first = String(command ?? '').trim().split(/\s+/)[0] ?? ''
-  return first.replace(/^["']|["']$/g, '').split(/[\\/]/).pop()!.slice(0, 40)
+  const name = (programWords(String(command ?? '').trim())[0] ?? '').split(/[\\/]/).pop()!
+  return /^[\w.+-]{1,40}$/.test(name) ? name : ''
 }
 
 export function jobStartOf(e: Obj, done: Obj): (Partial<Job> & { id: string; kind: JobKind }) | null {
@@ -531,7 +532,7 @@ export function jobStartOf(e: Obj, done: Obj): (Partial<Job> & { id: string; kin
     if (!id) return null
     const output = str(r.backgroundOutputPath) ?? /Output is being written to:\s*(.+?\.output)\b/.exec(text)?.[1] ?? null
     const title = jobText(e.description ?? `${programOf(e.command) || tool} command`, JOB_TITLE_MAX)
-    return { id, kind: 'shell', title, ...common, ...(output ? { output } : {}), ...(moved ? { note: 'moved to the background when it reached its timeout' } : {}) }
+    return { id, kind: 'shell', title, ...common, ...(output ? { output } : {}), ...(moved ? { note: r.timedOutAfterMs > 0 ? 'moved to the background when it reached its timeout' : 'moved to the background' } : {}) }
   }
   return null
 }
@@ -584,7 +585,7 @@ function listedStatus(status: unknown): JobStatus | 'live' | null {
 const listWaitingNote = 'the engine lists it as waiting'
 const askNote = 'a permission question waits for you'
 
-export function jobsAfterList(jobs: Job[], listed: readonly Obj[], now: number, finished?: (id: string) => boolean): Job[] | null {
+export function jobsAfterList(jobs: Job[], listed: readonly Obj[], now: number, finished?: (id: string) => boolean, asks = false): Job[] | null {
   let changed = false
   if (typeof finished === 'function') {
     for (const j of jobs) {
@@ -601,7 +602,7 @@ export function jobsAfterList(jobs: Job[], listed: readonly Obj[], now: number, 
     if (!jobOpen(j) && !(s === 'failed' && j.status === 'done_unverified')) continue
     if (s === null) continue
     if (s === 'live') {
-      if (j.status === 'waiting' && (j.note === listWaitingNote || j.note === askNote)) {
+      if (j.status === 'waiting' && (j.note === listWaitingNote || j.note === askNote && !asks)) {
         putRow(jobs, { id: j.id, status: 'running', last_activity_at: now }, now)
         changed = true
       }
@@ -765,7 +766,17 @@ export function asksPerson(e: Obj, verdict: Obj, mode: string | null | undefined
 export async function jobPermission($: EngineInterface, e: Obj, verdict: Obj, rt?: Ready): Promise<void> {
   try {
     const id = isObj(e) ? str(e.agentId) : null
-    if (!id || !asksPerson(e, verdict, modes.get(id), true) || !(await jobsLive(rt))) return
+    if (id && asksPerson(e, verdict, modes.get(id), true) && (await jobsLive(rt))) await jobWaits($, id)
+  } catch {}
+}
+
+let realAsks = false
+export function askedOnlyOfPersons(): void {
+  realAsks = true
+}
+
+export async function jobWaits($: EngineInterface, id: string): Promise<void> {
+  try {
     touchedAt.delete(id)
     await updateJobs($, (jobs, now) => {
       const j = jobs.find((x) => x.id === id)
@@ -780,7 +791,7 @@ export async function jobsFromList($: EngineInterface, listed: unknown, rt?: Rea
     if (!(await jobsLive(rt))) return
     const list = Array.isArray(listed) ? listed.filter(isObj) : []
     finishedFromList(list)
-    await updateJobs($, (jobs, now) => jobsAfterList(jobs, list, now, isFinished))
+    await updateJobs($, (jobs, now) => jobsAfterList(jobs, list, now, isFinished, realAsks))
   } catch {}
 }
 

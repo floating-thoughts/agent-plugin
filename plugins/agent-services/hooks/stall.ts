@@ -143,6 +143,7 @@ export function stallToolEnd(e: Obj, ran: Obj): string | null {
   try {
     if (!e || !ran || typeof ran !== 'object' || ran.deny !== undefined) return null
     const tool = String(e.tool ?? '')
+    if (/wait_agent$/.test(tool)) return null
     const agent = typeof e.agentId === 'string' && e.agentId ? e.agentId : ''
     const r = loopStep(loops[agent], loopFingerprint(e))
     loops[agent] = r.state

@@ -112,10 +112,10 @@ export function overrideNote(): string | null {
   return `agent-services note: agent-services is overridden ${span} (${what}). Claude Code's own permission checks still apply, and a delete that cannot be backed up first is still refused once.`
 }
 
-export function overrideLine(trigger: OverrideTrigger, scope: OverrideScope): string {
+export function overrideLine(trigger: OverrideTrigger, scope: OverrideScope, guards = trigger !== 'model'): string {
   const by = trigger === 'user-text' ? 'your message' : trigger === 'command' ? 'your command' : 'the agent, at your request'
   const span = scope === 'session' ? 'for the rest of this session' : 'for this turn'
-  const what = trigger === 'model'
+  const what = !guards
     ? 'no agent-services workflow hold, refusal or send-back stops the agent; the safety guards stay on'
     : `no agent-services hold, refusal or send-back stops the agent, and ${OVERRIDE_GUARDS} are off too`
   return `agent-services is overridden ${span} (trigger: ${by}): ${what}. /agent-services override off ends it. ${OVERRIDE_SCOPE_NOTE}`
@@ -170,8 +170,7 @@ function show($: EngineInterface, line: string): void {
   } catch {}
 }
 
-export async function overrideStart($: EngineInterface, trigger: OverrideTrigger, scope: OverrideScope, words: string, visible = true): Promise<string> {
-  const user = trigger !== 'model'
+export async function overrideStart($: EngineInterface, trigger: OverrideTrigger, scope: OverrideScope, words: string, visible = true, user = trigger !== 'model'): Promise<string> {
   if (scope === 'session') {
     sessionOn = true
     sessionUser = sessionUser || user
@@ -182,7 +181,7 @@ export async function overrideStart($: EngineInterface, trigger: OverrideTrigger
   }
   lastTrigger = trigger
   await record($, 'start', trigger, scope, words)
-  const line = overrideLine(trigger, scope)
+  const line = overrideLine(trigger, scope, user)
   if (visible) show($, line)
   return line
 }
@@ -206,7 +205,7 @@ export async function overridePrompt($: EngineInterface, e: Obj): Promise<string
       if (turnLeft === 0) turnUser = false
       if (turnOnly && turnLeft === 0) await record($, 'end', 'expiry', 'turn', '')
       const text = e.text
-      if (overrideMatch(text)) await overrideStart($, 'user-text', 'turn', String(text))
+      if (overrideMatch(text)) await overrideStart($, 'user-text', 'turn', String(text), true, !/\bworkflow\s+(?:gates?|holds?|checks?)\b/i.test(text))
     }
     const note = overrideNote()
     return note ? [note] : []

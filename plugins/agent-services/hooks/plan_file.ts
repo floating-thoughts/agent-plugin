@@ -6,19 +6,41 @@ export const PLAN_FILE = 'agent-state.md'
 
 const slash = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '')
 
+export function labelLine(line: string, section: string, opened: boolean, rest = ''): { turns: boolean; section: string; opened: boolean; goal?: string } | null {
+  const m = /^(?:\*\*|__)?([A-Za-z][A-Za-z ]{0,30}?)(?:\*\*|__)?([ \t]*\([^()]*\)(?:\*\*|__)?)?:(?:\*\*|__)?(?:[ \t]+(\S.*))?$/.exec(line.trimEnd())
+  if (!m || m[2] && !/^(?:plan|steps)$/i.test(m[1]!)) return null
+  const word = m[1]!.toLowerCase()
+  const opens = /^(?:plan|steps)$/.test(word) && !m[3] ? 'plan' : /^goals?$/.test(word) && (section === rest || opened) ? 'goal' : ''
+  const stays = opens === 'plan' || opens === 'goal' && !m[3]
+  return { turns: opens !== '' || opened, section: stays ? opens : rest, opened: stays, goal: opens === 'goal' ? m[3]?.trim() : undefined }
+}
+
+export function underLabel(): (line: string, heading: boolean) => boolean {
+  let [section, opened, fence] = ['', false, false]
+  return (line, heading) => {
+    if (/^\s*(?:```|~~~)/.test(line)) fence = !fence
+    if (fence) return false
+    const l = heading ? { turns: true, section: '', opened: false } : labelLine(line, section, opened)
+    if (l?.turns) [section, opened] = [l.section, l.opened]
+    return !l?.turns && opened && section === 'plan'
+  }
+}
+
 export function planSteps(text: string | null): PlanStep[] {
   if (typeof text !== 'string') return []
   const out: PlanStep[] = []
   const seen = new Set<string>()
   let inPlan = false
+  const named = underLabel()
   for (const line of text.slice(0, 256 * 1024).split(/\r?\n/)) {
     if (line.length > 500) continue
     const h = /^\s{0,3}(#{1,6})\s+(.*)$/.exec(line)
+    const byName = named(line, !!h && h[1]!.length <= 3)
     if (h) {
-      if (h[1]!.length <= 3) inPlan = h[1]!.length > 1 && /^plan\b/i.test(h[2]!.trim())
+      if (h[1]!.length <= 3) inPlan = h[1]!.length > 1 && /^(?:plan|steps)\b/i.test(h[2]!.trim())
       continue
     }
-    if (!inPlan) continue
+    if (!inPlan && !byName) continue
     const m = /^\s*(?:[-*+]|\d{1,3}[.)]) +\[([ xX~])\] +([A-Za-z0-9][\w.-]{0,39}) *: *(.*)$/.exec(line)
     if (!m) continue
     let rest = m[3]!.trim()

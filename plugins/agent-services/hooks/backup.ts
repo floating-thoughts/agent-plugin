@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import { commandsOf, programBase, programWords, shellLine, splitOutsideQuotes } from './cmdguard'
-import { b64Encode, sha256Hex, utf8 } from './e2e'
+import { sha256Hex, utf8 } from './e2e'
 import { dataDir, engineDirs } from './engine_env'
 import { joinPath, normpath, normPath } from './paths'
 import { NOTE_PREFIX, SUGGESTION_PREFIX } from './review'
@@ -12,6 +12,10 @@ export const BACKUP_DAYS = 5
 export const BACKUP_ONE_MAX = 1024 ** 3
 export const BACKUP_TOTAL_MAX = 10 * 1024 ** 3
 const HELPER_TIMEOUT_MS = 60_000
+export const BACKUP_WAIT_MS = 7500
+const COPY_SHARE = 0.6
+const SMALL = 1024 ** 2
+const REMOVES = /^(?:rm|find|clean|robocopy|served)$/
 
 type Obj = Record<string, any>
 type Kind = 'file' | 'dir'
@@ -32,18 +36,30 @@ type Entry = { path: string; root: string; at: number; bytes: number; files: num
 type Index = { version: 1; entries: Record<string, Entry> }
 type Report = { deny?: string; notes: string[] }
 type Failed = { path: string; why: string }
-type JobResult = { ok?: boolean; exists?: boolean; kind?: Kind; files?: number; bytes?: number; why?: string; aside?: boolean; paths?: string[] }
+type JobResult = { ok?: boolean; exists?: boolean; kind?: Kind; files?: number; bytes?: number; why?: string; error?: string; aside?: boolean; paths?: string[] }
 type Measured = Target & { kind: Kind; files: number; bytes: number }
 type Lease = { path: string; token: string; done: () => void }
-type Child = { token?: any; text: string; answered: boolean; off: boolean }
+type Child = { token?: any; text: string; answered: boolean; off: boolean
+  asking?: boolean
+  copyEnd?: number
+  late?: boolean
+  key?: string
+  waiting?: Waiting[]
+  unfinished?: Waiting[]
+  indexing?: Promise<unknown>
+  saved?: string
+}
+type Waiting = { path: string; op: string; kind?: Kind; files?: number; bytes?: number }
 
-let limits = { one: BACKUP_ONE_MAX, total: BACKUP_TOTAL_MAX, days: BACKUP_DAYS }
-let refused = new Map<string, number>()
+let limits = { one: BACKUP_ONE_MAX, total: BACKUP_TOTAL_MAX, days: BACKUP_DAYS, wait: BACKUP_WAIT_MS }
+let refused = new Map<string, { until: number; late: string[] }>()
 let dryRuns = new Map<string, string>()
 let pending = Promise.resolve()
+let idle: any
+let shellCalls = 0
 
-export function backupLimitsForTest(one = BACKUP_ONE_MAX, total = BACKUP_TOTAL_MAX, days = BACKUP_DAYS): void {
-  limits = { one, total, days }
+export function backupLimitsForTest(one = BACKUP_ONE_MAX, total = BACKUP_TOTAL_MAX, days = BACKUP_DAYS, wait = BACKUP_WAIT_MS): void {
+  limits = { one, total, days, wait }
 }
 
 export function backupResetForTest(): void {
@@ -213,6 +229,21 @@ function contentPaths(args: string[]): string[] {
   return paths.flatMap((path) => splitOutsideQuotes(path, /,/, { powershell: true }))
 }
 
+function truncatePaths(args: string[]): string[] {
+  const files: string[] = []
+  let size = ''
+  for (let i = 0; i < args.length; i++) {
+    const word = unquote(args[i]!)
+    const flag = /^(?:-[co]*([sr])(.*)|--(size|reference)(?:=(.*))?)$/.exec(word)
+    if (word === '--') { files.push(...args.slice(i + 1)); break }
+    if (flag) {
+      const value = (flag[2] || flag[4]) ?? args[++i] ?? ''
+      if ((flag[1] ?? flag[3])!.startsWith('s')) size = unquote(value).trim()
+    } else if (!word.startsWith('-')) files.push(args[i]!)
+  }
+  return /^[+>%]/.test(size) ? [] : files
+}
+
 function sedPaths(args: string[]): { files: string[]; suffix: string } | null {
   const files: string[] = []
   let suffix: string | undefined
@@ -234,7 +265,7 @@ function sedPaths(args: string[]): { files: string[]; suffix: string } | null {
 
 function planFind(args: string[], cwd: string | null, home: string, windows: boolean, powershell: boolean, plan: Plan): void {
   if (!args.some((word) => unquote(word) === '-delete')) {
-    if (args.some((word, i) => /^-(?:exec|execdir|ok|okdir)$/.test(unquote(word)) && /^(?:rm|rmdir|mv|cp|sed|sh|bash)$/.test(programBase(unquote(args[i + 1] ?? ''))))) {
+    if (args.some((word, i) => /^-(?:exec|execdir|ok|okdir)$/.test(unquote(word)) && /^(?:rm|rmdir|mv|cp|sed|truncate|sh|bash)$/.test(programBase(unquote(args[i + 1] ?? ''))))) {
       plan.unresolved.push('find ' + args.join(' '))
     }
     return
@@ -532,6 +563,8 @@ function blockScope(steps: Step[], at: number, scope: Scope, powershell: boolean
   return inside
 }
 
+const CHANGES_FILES = /(?:^|[;&|({\n]|\b(?:do|then|else|sudo|xargs|env)\s)\s*["']?(?:(?:eval|source|shred|unlink|dd|iex|invoke-expression|start-process)\s|\.\s|[&.]\s*["']?\$|%\w+%)|(?:\]::|\.)(?:delete|move|moveto|copyto|replace|create|write\w*|openwrite)\(/i
+
 export function backupPlan(tool: string, command: string, cwd: string, home: string, windows: boolean, extra: readonly RegExp[] = [], places?: Places): Plan {
   const plan: Plan = { targets: [], git: [], unresolved: [] }
   try {
@@ -554,6 +587,8 @@ export function backupPlan(tool: string, command: string, cwd: string, home: str
       plan.unresolved.push(word)
       if (places) (plan.held ??= []).push(word)
     }
+    const touches = (line: string, shell: string) => CHANGES_FILES.test(line) || (!/^p/.test(shell) && /(?:^|[;&|({\n]|\b(?:do|then|else)\s)\s*["']?[$`]/.test(line)) ||
+      Object.values(backupPlan(shell, line, cwd, home, windows, extra, places)).some((found) => found.length > 0)
     const expand = (word: string, assign = false) => expandWord(word, powershell ? 'powershell' : 'bash', userHome, lookup, assign)
     let filled = false
     const nothingIn = (value: string) => powershell ? value === FRESH : !filled && value.startsWith(FRESH) && !value.includes('..')
@@ -640,13 +675,13 @@ export function backupPlan(tool: string, command: string, cwd: string, home: str
           raw = programWords(nested, { powershell: true })
           name = unquote(raw[0] ?? '')
           program = programBase(name)
-          if (commandsOf(nested, { powershell: true }).length !== 1) {
-            plan.unresolved.push(nested)
+          if (commandsOf(nested, { powershell: true }).length !== 1 || redirectsOf(nested, true).redirects.length) {
+            if (touches(nested, 'powershell')) plan.unresolved.push(nested)
             continue
           }
-          if (!/^(?:del|erase|rd|rmdir|move)$/.test(program)) continue
+          if (!/^(?:del|erase|rd|rmdir|move|truncate)$/.test(program)) continue
         } else if (!powershell && /^(?:timeout|nice|ionice|stdbuf|setsid|doas|builtin|chronic|busybox|-.*)$/.test(program)) {
-          const inner = raw.findIndex((word, i) => i > 0 && /^(?:rm|rmdir|mv|cp|sed|git|find|xargs|bash|sh)$/.test(programBase(unquote(word))))
+          const inner = raw.findIndex((word, i) => i > 0 && /^(?:rm|rmdir|mv|cp|sed|git|find|xargs|truncate|bash|sh)$/.test(programBase(unquote(word))))
           if (inner > 0) {
             raw = raw.slice(inner)
             name = unquote(raw[0]!)
@@ -661,7 +696,7 @@ export function backupPlan(tool: string, command: string, cwd: string, home: str
         if (/^(?:bash|sh|dash|zsh|ksh|powershell|pwsh)$/.test(program)) {
           const nested = shellLine(raw)
           const script = args.find((word) => /\.(?:ps1|sh|cmd|bat)$/i.test(unquote(word))) ?? args.find((word) => !word.startsWith('-'))
-          plan.unresolved.push(nested ?? script ?? name)
+          if (nested === null || touches(unquote(nested), /^p/.test(program) ? 'powershell' : 'bash')) plan.unresolved.push(nested ?? script ?? name)
           continue
         }
         if (program === 'cd' || program === 'set-location' || program === 'sl' || program === 'pushd' || program === 'push-location') {
@@ -701,7 +736,7 @@ export function backupPlan(tool: string, command: string, cwd: string, home: str
           if (sure && known.some((word) => /[$`]/.test(word))) for (const word of plan.unresolved.splice(already)) hold(word)
           continue
         }
-        const xargs = program === 'xargs' && args.find((word) => /^(?:rm|rmdir|mv|cp|sed|git|sh|bash)$/.test(programBase(unquote(word))))
+        const xargs = program === 'xargs' && args.find((word) => /^(?:rm|rmdir|mv|cp|sed|git|truncate|sh|bash)$/.test(programBase(unquote(word))))
         if (xargs) {
           plan.unresolved.push(`xargs ${xargs}`)
           continue
@@ -723,6 +758,16 @@ export function backupPlan(tool: string, command: string, cwd: string, home: str
         if (powershell && args.some((a) => /^-whatif(?::\$true)?$/i.test(unquote(a)))) continue
         if (powershell && /^(?:set-content|out-file)$/.test(program)) {
           if (program !== 'out-file' || !args.some((a) => /^-append(?::\$true)?$/i.test(unquote(a)))) add(contentPaths(args), program)
+          continue
+        }
+        if (program === 'truncate') {
+          add(truncatePaths(args), 'redirect')
+          continue
+        }
+        if (powershell && !cmd && /^(?:clear-content|clc)$/.test(program)) {
+          const paths = contentPaths(args)
+          if (paths.length) add(paths, 'redirect')
+          else plan.unresolved.push(stage.trim())
           continue
         }
         const cmdRemove = /^(?:del|erase|rd|rmdir)$/.test(program)
@@ -775,29 +820,74 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+[Environment]::CurrentDirectory = $env:SystemRoot # held open for a session, it keeps no other folder in use
+[Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'AboveNormal' # a call waits for it: short work, ahead of a build that fills the machine
+# Whole lists go to .NET in one call: PowerShell itself takes up to a millisecond for each function call or cmdlet
+$sha = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
+$copyFile = [Delegate]::CreateDelegate([Func[IO.FileInfo, string, IO.FileInfo]], [IO.FileInfo].GetMethod('CopyTo', [Type[]]@([string])))
+$dropFile = [Delegate]::CreateDelegate([Action[IO.FileInfo]], [IO.FileInfo].GetMethod('Delete'))
+$readFile = [Delegate]::CreateDelegate([Func[string, byte[]]], [IO.File].GetMethod('ReadAllBytes'))
+$hashBytes = [Delegate]::CreateDelegate([Func[[byte[]], [byte[]]]], $sha, [Security.Cryptography.HashAlgorithm].GetMethod('ComputeHash', [Type[]]@([byte[]])))
+$hashText = [Delegate]::CreateDelegate([Func[[byte[]], string]], [BitConverter].GetMethod('ToString', [Type[]]@([byte[]])))
 function Item($path) {
-  try { Get-Item -LiteralPath $path -Force } catch [System.Management.Automation.ItemNotFoundException] {}
+  $item = [IO.DirectoryInfo]::new($path)
+  if ($item.Exists) { return $item }
+  $item = [IO.FileInfo]::new($path)
+  if ($item.Exists) { return $item }
+  $parent = [IO.Path]::GetDirectoryName($path)
+  if (!$parent) { return }
+  try { if (![IO.Directory]::GetFileSystemEntries($parent, [IO.Path]::GetFileName($path)).Length) { return } }
+  catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return }
+  throw 'the path could not be read'
+}
+function Reason($err) {
+  $why = $err.Exception.GetBaseException()
+  if ($why -is [AggregateException]) { $why = $why.InnerExceptions[0].GetBaseException() }
+  ($why.Message -replace '\s+', ' ').Trim()
 }
 # every link has the ReparsePoint attribute (1024); LinkType opens the file, so it is read only then
 function Link($item) { $item -and ([int]$item.Attributes -band 1024) -and $item.LinkType -in 'SymbolicLink', 'Junction' }
+$checked = [Collections.Generic.HashSet[string]]::new() # the folders this operation has looked at
 function Parents($path) {
-  for ($p = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($path)); $p; $p = [IO.Path]::GetDirectoryName($p)) {
+  for ($p = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($path)); $p -and $checked.Add($p); $p = [IO.Path]::GetDirectoryName($p)) {
     try { if (!([int][IO.File]::GetAttributes($p) -band 1024)) { continue } } catch {}
-    if (Link (Item $p)) { throw 'link' }
+    if (Link (Item $p)) { [void]$checked.Remove($p); throw 'link' }
   }
+}
+# A tree as lists: the folders (each before what is in it), the files and the links, with their paths below the root
+function Walk($item) {
+  if (!$item -or (Link $item)) { throw 'missing or link' }
+  if ($item -is [IO.FileInfo]) { return @{folders=@(); at=@(); files=@($item); names=@(''); links=@(); bytes=$item.Length} }
+  $t = @{folders=[Collections.Generic.List[IO.FileSystemInfo]]::new(); at=[Collections.Generic.List[string]]::new()
+    files=[Collections.Generic.List[IO.FileInfo]]::new(); names=[Collections.Generic.List[string]]::new()
+    links=[Collections.Generic.List[IO.FileSystemInfo]]::new(); bytes=[long]0}
+  $folders = $t.folders; $at = $t.at; $files = $t.files; $names = $t.names; $bytes = [long]0
+  $folders.Add($item); $at.Add('')
+  for ($i = 0; $i -lt $folders.Count; $i++) {
+    $below = $at[$i] + '\'
+    foreach ($child in $folders[$i].GetFileSystemInfos()) {
+      if (([int]$child.Attributes -band 1024) -and (Link $child)) { $t.links.Add($child) }
+      elseif ($child -is [IO.DirectoryInfo]) { $folders.Add($child); $at.Add($below + $child.Name) }
+      else { $files.Add($child); $names.Add($below + $child.Name); $bytes += $child.Length }
+    }
+  }
+  $t.bytes = $bytes
+  $t
 }
 function Drop($path) {
   $item = Item $path
   if (!$item) { return }
-  if ($item.PSIsContainer) {
-    if (!(Link $item)) { foreach ($child in Get-ChildItem -LiteralPath $path -Force) { Drop $child.FullName } }
-    [IO.Directory]::Delete($path)
-  } elseif (Link $item) { [IO.File]::Delete($path) }
-  else { Remove-Item -LiteralPath $path -Force }
+  if (Link $item) { $item.Delete(); return }
+  $t = Walk $item
+  foreach ($file in $t.files) { if ([int]$file.Attributes -band 1) { $file.Attributes = 'Normal' } } # read-only
+  if ($t.files.Count -gt 8) { [Linq.ParallelEnumerable]::ForAll([Linq.ParallelEnumerable]::AsParallel($t.files), $dropFile) }
+  else { foreach ($file in $t.files) { $file.Delete() } }
+  foreach ($link in $t.links) { $link.Delete() }
+  for ($i = $t.folders.Count - 1; $i -ge 0; $i--) { $t.folders[$i].Delete() }
 }
 function Rename($from, $to) {
   $item = Item $from
-  if ($item.PSIsContainer) { [IO.Directory]::Move($from, $to) }
+  if ($item -is [IO.DirectoryInfo]) { [IO.Directory]::Move($from, $to) }
   else { [IO.File]::Move($from, $to) }
 }
 function Prepare-Volume($path) {
@@ -813,12 +903,12 @@ function Prepare-Volume($path) {
     $acl.AddAccessRule($rule)
     [void][IO.Directory]::CreateDirectory($path, $acl)
     $item = Item $path
-    if (!$item.PSIsContainer -or (Link $item)) { throw 'volume' }
+    if (!($item -is [IO.DirectoryInfo]) -or (Link $item)) { throw 'volume' }
     $grant = '*' + $sid.Value + ':(OI)(CI)F'
     $null = & (Join-Path $env:SystemRoot 'System32\icacls.exe') $path /inheritance:r /grant:r $grant
     if ($LASTEXITCODE -ne 0) { throw 'volume' }
   }
-  if (!$item.PSIsContainer -or (Link $item)) { throw 'volume' }
+  if (!($item -is [IO.DirectoryInfo]) -or (Link $item)) { throw 'volume' }
   $acl = Get-Acl -LiteralPath $path
   $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
   $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
@@ -831,7 +921,7 @@ function Prepare-Volume($path) {
 }
 function Write-Index($path, $tmp, $data) {
   $item = Item $path
-  if ($item -and ($item.PSIsContainer -or (Link $item))) { throw 'index' }
+  if ($item -and (($item -is [IO.DirectoryInfo]) -or (Link $item))) { throw 'index' }
   $file = [IO.File]::Open($tmp, 'CreateNew', 'Write', 'None')
   try {
     try {
@@ -847,15 +937,16 @@ function Find-Tree($item, $query, $depth, $paths) {
   if (Link $item) { return $false }
   $empty = $true
   $removable = $true
-  if ($item.PSIsContainer) {
-    $children = @(Get-ChildItem -LiteralPath $item.FullName -Force)
+  $isFolder = $item -is [IO.DirectoryInfo]
+  if ($isFolder) {
+    $children = $item.GetFileSystemInfos()
     $empty = $children.Count -eq 0
     foreach ($child in $children) {
       if ($depth -ge $query.max -or !(Find-Tree $child $query ($depth + 1) $paths)) { $removable = $false }
     }
   } else { $empty = $item.Length -eq 0 }
   if (!$removable -or $depth -lt $query.min -or ($query.empty -and !$empty)) { return $false }
-  if (($query.type -eq 'f' -and $item.PSIsContainer) -or ($query.type -eq 'd' -and !$item.PSIsContainer)) { return $false }
+  if (($query.type -eq 'f' -and $isFolder) -or ($query.type -eq 'd' -and !$isFolder)) { return $false }
   foreach ($name in $query.names) {
     $options = if ($name.ignoreCase) { 'IgnoreCase' } else { 'None' }
     $pattern = [System.Management.Automation.WildcardPattern]::new($name.pattern, $options)
@@ -865,54 +956,54 @@ function Find-Tree($item, $query, $depth, $paths) {
   return $true
 }
 function Copy-Tree($item, $to) {
-  if ($item.PSIsContainer) {
-    [void][IO.Directory]::CreateDirectory($to)
-    foreach ($child in Get-ChildItem -LiteralPath $item.FullName -Force) {
-      if (!(Link $child)) { Copy-Tree $child ([IO.Path]::Combine($to, $child.Name)) }
-    }
-    [IO.Directory]::SetLastWriteTimeUtc($to, $item.LastWriteTimeUtc)
-  } else {
-    [IO.File]::Copy($item.FullName, $to, $false)
-  }
+  $t = Walk $item
+  foreach ($name in $t.at) { [void][IO.Directory]::CreateDirectory($to + $name) }
+  if ($t.files.Count -gt 8) {
+    $targets = [string[]]@(foreach ($name in $t.names) { $to + $name })
+    $null = [Linq.ParallelEnumerable]::ToArray([Linq.ParallelEnumerable]::Zip(
+      [Linq.ParallelEnumerable]::AsOrdered([Linq.ParallelEnumerable]::AsParallel($t.files)),
+      [Linq.ParallelEnumerable]::AsOrdered([Linq.ParallelEnumerable]::AsParallel($targets)), $copyFile))
+  } else { for ($i = 0; $i -lt $t.files.Count; $i++) { [void]$t.files[$i].CopyTo($to + $t.names[$i]) } }
+  for ($i = $t.folders.Count - 1; $i -ge 0; $i--) { [IO.Directory]::SetLastWriteTimeUtc($to + $t.at[$i], $t.folders[$i].LastWriteTimeUtc) }
 }
-function Tree($item, $relative, $entries, $rejectLinks) {
-  if (Link $item) { if ($rejectLinks) { throw 'verify' }; return }
-  $entries.Add($relative, $item)
-  if ($item.PSIsContainer) {
-    foreach ($child in Get-ChildItem -LiteralPath $item.FullName -Force) {
-      Tree $child ($relative + '/' + $child.Name) $entries $rejectLinks
-    }
-  }
+function Hash-Batch($paths) {
+  try {
+    $read = [Linq.ParallelEnumerable]::ToArray([Linq.ParallelEnumerable]::Select([Linq.ParallelEnumerable]::AsOrdered([Linq.ParallelEnumerable]::AsParallel([string[]]$paths)), $readFile))
+    [Linq.Enumerable]::ToArray([Linq.Enumerable]::Select([Linq.Enumerable]::Select([byte[][]]$read, $hashBytes), $hashText))
+  } catch { foreach ($path in $paths) { Hash-File $path 4096 } } # one is open for writing: read it as a copy does
 }
-function Entries($item, $rejectLinks = $false) {
-  if (!$item -or (Link $item)) { throw 'missing or link' }
-  $entries = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-  Tree $item '' $entries $rejectLinks
-  return ,$entries
+function Hash-File($path, $buffer) {
+  $file = [IO.FileStream]::new($path, 'Open', 'Read', 'ReadWrite, Delete', $buffer)
+  try { [BitConverter]::ToString($sha.ComputeHash($file)) } finally { $file.Dispose() }
 }
-function Count-Files($entries) {
-  $files = 0; $bytes = [long]0
-  foreach ($item in $entries.Values) {
-    if (!$item.PSIsContainer) { $files++; $bytes += $item.Length }
+function Hashes($files) {
+  if ($files.Count -eq 1 -and $files[0].Length -le 1048576) { return Hash-File $files[0].FullName 4096 }
+  $batch = [Collections.Generic.List[string]]::new(); $bytes = 0
+  foreach ($file in $files) {
+    if ($file.Length -gt 1048576) { if ($batch.Count) { Hash-Batch $batch; $batch.Clear(); $bytes = 0 }; Hash-File $file.FullName 1048576; continue }
+    $batch.Add($file.FullName); $bytes += $file.Length
+    if ($bytes -gt 33554432) { Hash-Batch $batch; $batch.Clear(); $bytes = 0 }
   }
-  @{files=$files; bytes=$bytes}
+  if ($batch.Count) { Hash-Batch $batch }
 }
 function Verify($src, $data) {
-  $source = Entries (Item $src)
-  $copy = Entries (Item $data) $true
-  if ($source.Count -ne $copy.Count) { throw 'verify' }
-  $size = Count-Files $source
-  if ($size.bytes -gt [long]$env:AS_MAX) { throw 'verify' }
-  foreach ($name in $source.Keys) {
-    $a = $source[$name]; $b = $copy[$name]
-    if (!$b -or $a.PSIsContainer -ne $b.PSIsContainer) { throw 'verify' }
-    if (!$a.PSIsContainer) {
-      if ($a.Length -ne $b.Length -or
-          (Get-FileHash -LiteralPath $a.FullName -Algorithm SHA256).Hash -ne
-          (Get-FileHash -LiteralPath $b.FullName -Algorithm SHA256).Hash) { throw 'verify' }
-    }
-  }
-  $size
+  $differs = 'the copy is not the same as the original, which may be changing'
+  $a = Walk (Item $src)
+  $b = Walk (Item $data)
+  if ($a.bytes -gt [long]$env:AS_MAX) { throw 'it grew over the size limit' }
+  if ($b.links.Count -or $a.files.Count -ne $b.files.Count -or $a.folders.Count -ne $b.folders.Count -or $a.bytes -ne $b.bytes) { throw $differs }
+  $copies = [Collections.Hashtable]::new([StringComparer]::Ordinal)
+  for ($i = 0; $i -lt $b.files.Count; $i++) { $copies[$b.names[$i]] = $b.files[$i] }
+  foreach ($name in $b.at) { $copies[$name] = 'folder' }
+  foreach ($name in $a.at) { if ($copies[$name] -isnot [string]) { throw $differs } }
+  $same = @(for ($i = 0; $i -lt $a.files.Count; $i++) { # the copies in the order of the originals
+    $copy = $copies[$a.names[$i]]
+    if ($copy -isnot [IO.FileInfo] -or $copy.Length -ne $a.files[$i].Length) { throw $differs }
+    $copy
+  })
+  $of = @(Hashes $a.files); $copied = @(Hashes $same)
+  if ($of.Count -ne $a.files.Count -or ($of -join ' ') -cne ($copied -join ' ')) { throw $differs }
+  @{files=$a.files.Count; bytes=$a.bytes}
 }
 function Lease($path) {
   $item = Item $path
@@ -950,9 +1041,9 @@ function Run-Job($src, $tmp, $old, $dest) {
       $item = Item $src
       if (!$item) { return @{path=$src; exists=$false} }
       if (Link $item) { return @{path=$src; exists=$true; ok=$false; why='link'} }
-      $size = Count-Files (Entries $item)
-      $size.path = $src; $size.exists = $true
-      $size.kind = if ($item.PSIsContainer) { 'dir' } else { 'file' }
+      $t = Walk $item
+      $size = @{files=$t.files.Count; bytes=$t.bytes; path=$src; exists=$true}
+      $size.kind = if ($item -is [IO.DirectoryInfo]) { 'dir' } else { 'file' }
       return $size
     }
     'copy' {
@@ -963,7 +1054,7 @@ function Run-Job($src, $tmp, $old, $dest) {
         if (Item $dest) { Drop $old } else { Rename $old $dest }
       }
       $item = Item $src
-      if (!$item -or (Link $item)) { return @{ok=$false; why='copy'} }
+      if (!$item -or (Link $item)) { throw 'it is gone or became a link' }
       [void][IO.Directory]::CreateDirectory($tmp)
       try { Copy-Tree $item (Join-Path $tmp 'data') } catch { Drop $tmp; throw }
       return @{ok=$true}
@@ -971,7 +1062,7 @@ function Run-Job($src, $tmp, $old, $dest) {
     'swap' {
       Parents (Join-Path $tmp 'data')
       try { $size = Verify $src (Join-Path $tmp 'data') }
-      catch { Drop $tmp; return @{ok=$false; why='verify'} }
+      catch { $why = Reason $_; Drop $tmp; return @{ok=$false; why='verify'; error=$why} }
       if (Item $dest) { Rename $dest $old }
       try { Rename $tmp $dest }
       catch { if (Item $old) { Rename $old $dest }; Drop $tmp; throw }
@@ -1015,11 +1106,11 @@ function Run-Job($src, $tmp, $old, $dest) {
 }
 while ($null -ne ($line = [Console]::ReadLine())) {
   $a = $line.Split([char]9)
-  if ($a[0] -ceq '#op') { $env:AS_OP = $a[1]; $env:AS_MAX = $a[2]; $env:AS_LOCK_TOKEN = $a[3]; continue }
+  if ($a[0] -ceq '#op') { $env:AS_OP = $a[1]; $env:AS_MAX = $a[2]; $env:AS_LOCK_TOKEN = $a[3]; $checked.Clear(); continue }
   try { $answer = Run-Job $a[0] $a[1] $a[2] $a[3] }
   catch {
     $why = if ($_.Exception.Message -eq 'link') { 'link' } else { $env:AS_OP }
-    $answer = @{ok=$false; why=$why}
+    $answer = @{ok=$false; why=$why; error=(Reason $_)}
   }
   [Console]::WriteLine((ConvertTo-Json -InputObject $answer -Compress))
 }
@@ -1027,7 +1118,7 @@ while ($null -ne ($line = [Console]::ReadLine())) {
 
 const BACKUP_SH = String.raw`
 umask 077
-exec 2>/dev/null
+cd /
 tab=$(printf '\t')
 exists() { [ -e "$1" ] || [ -L "$1" ]; }
 regular() { [ ! -L "$1" ] && { [ -d "$1" ] || [ -f "$1" ]; }; }
@@ -1178,36 +1269,56 @@ job() {
 }
 while IFS="$tab" read -r src tmp old dest; do
   if [ "$src" = '#op' ]; then AS_OP=$tmp; AS_MAX=$old; AS_LOCK_TOKEN=$dest; continue; fi
-  answer=$(job "$src" "$tmp" "$old" "$dest")
-  if [ "$?" -ne 0 ]; then printf '{"ok":false,"why":"%s"}\n' "$AS_OP"
-  elif [ -n "$answer" ]; then printf '%s\n' "$answer"
-  else printf '%s\n' '{"ok":true}'; fi
+  answer=$(job "$src" "$tmp" "$old" "$dest" 2>&1)
+  failed=$?
+  answer=$(printf '%s\n' "$answer" | tail -n 1)
+  if [ "$failed" -ne 0 ]; then
+    printf '{"ok":false,"why":"%s","error":"%s"}\n' "$AS_OP" "$(printf '%s' "$answer" | tr -d '\000-\037' | sed 's/[\\"]/\\&/g')"
+  else case "$answer" in
+    '{"'*) printf '%s\n' "$answer" ;;
+    *) printf '%s\n' '{"ok":true}' ;;
+  esac; fi
 done
 `
 
 function helperArgv(windows: boolean): string[] {
-  if (!windows) return ['sh', '-c', BACKUP_SH]
-  const encoded = new Uint8Array(BACKUP_PS.length * 2)
-  for (let i = 0; i < BACKUP_PS.length; i++) encoded[2 * i] = BACKUP_PS.charCodeAt(i)
-  return ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', b64Encode(encoded)]
+  return windows ? ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', BACKUP_PS] : ['sh', '-c', BACKUP_SH]
 }
 
 const newChild = (): Child => ({ text: '', answered: false, off: false })
 
 async function closeChild($: EngineInterface, child: Child): Promise<void> {
-  const token = child.token
+  const { token, asking } = child
   child.off = true
   child.token = undefined
-  if (token !== undefined) try { await $.process.close({ token }) } catch {}
+  if (token === undefined) return
+  if (!asking && idle === undefined) idle = token
+  else try { await $.process.close({ token }) } catch {}
 }
 
-async function askChild($: EngineInterface, child: Child, windows: boolean, text: string, count: number): Promise<string[] | null> {
+export async function warm($: EngineInterface): Promise<void> {
+  const child = newChild()
+  try {
+    if (!drive((await engineDirs($)).home) || idle !== undefined) return
+    child.token = (await $.process.open({ argv: helperArgv(true), cwd: $.plugin.root })).token
+  } catch {}
+  await closeChild($, child)
+}
+
+async function askChild($: EngineInterface, child: Child, windows: boolean, text: string, count: number, stop = Infinity): Promise<string[] | null> {
   if (child.off) return null
   let timer: ReturnType<typeof setTimeout> | undefined
+  const held = child.token === undefined && idle !== undefined
   try {
-    if (child.token === undefined) child.token = (await $.process.open({ argv: helperArgv(windows), cwd: $.plugin.root })).token
+    if (held) { child.token = idle; idle = undefined }
+    if (child.token === undefined) {
+      const { token } = await $.process.open({ argv: helperArgv(windows), cwd: $.plugin.root })
+      child.token = token
+      if (child.off) { await closeChild($, child); return null }
+    }
     const token = child.token
-    const end = Date.now() + 3 * HELPER_TIMEOUT_MS
+    child.asking = true
+    const end = Math.min(stop, Date.now() + 3 * HELPER_TIMEOUT_MS)
     for (let i = 0; i < text.length; i += 1_000_000) await $.process.send({ token, text: text.slice(i, i + 1_000_000) })
     while (child.text.split('\n').length <= count) {
       const read = $.process.read({ token })
@@ -1222,10 +1333,16 @@ async function askChild($: EngineInterface, child: Child, windows: boolean, text
     const lines = child.text.split('\n')
     child.text = lines.slice(count).join('\n')
     child.answered = true
+    child.asking = false
     return lines.slice(0, count)
   } catch {
-    const answered = child.answered
+    const { answered, off } = child
+    child.asking = true
     await closeChild($, child)
+    if (held && !answered && !off) {
+      Object.assign(child, { off: false, text: '' })
+      return askChild($, child, windows, text, count, stop)
+    }
     return answered ? child.text.split('\n').slice(0, -1) : null
   } finally {
     clearTimeout(timer)
@@ -1235,14 +1352,19 @@ async function askChild($: EngineInterface, child: Child, windows: boolean, text
 async function helper($: EngineInterface, child: Child, home: string, op: 'measure' | 'copy' | 'swap' | 'rollback' | 'restore' | 'remove' | 'prepare' | 'index' | 'find',
   jobs: string[][], token = ''): Promise<JobResult[]> {
   if (!jobs.length) return []
+  const over = () => child.late && op !== 'remove' && op !== 'rollback'
+  if (over()) return jobs.map(() => ({}))
   try {
     const windows = !!drive(home) || jobs.some((job) => job.some(drive))
     const max = String(backupLimits().one)
+    const stop = op === 'copy' ? child.copyEnd : undefined
     const stdin = `${jobs.map((job) => job.join('\t')).join('\n')}\n`
-    let lines = await askChild($, child, windows, `#op\t${op}\t${max}\t${token}\n${stdin}`, jobs.length)
+    let lines = await askChild($, child, windows, `#op\t${op}\t${max}\t${token}\n${stdin}`, jobs.length, stop)
+    if (!lines && over()) return jobs.map(() => ({}))
     if (!lines) {
       const r: any = await $.process.run(helperArgv(windows), {
-        cwd: $.plugin.root, env: { AS_OP: op, AS_MAX: max, AS_LOCK_TOKEN: token }, timeoutMs: HELPER_TIMEOUT_MS, stdin,
+        cwd: $.plugin.root, env: { AS_OP: op, AS_MAX: max, AS_LOCK_TOKEN: token }, stdin,
+        timeoutMs: Math.max(1, Math.min(HELPER_TIMEOUT_MS, (stop ?? Infinity) - Date.now())),
       })
       lines = String(r?.stdout ?? '').split(/\r?\n/).filter((line) => line.trim())
     }
@@ -1331,6 +1453,7 @@ async function takeLease($: EngineInterface, child: Child, home: string): Promis
   const token = sha256Hex(utf8(`${Date.now()}:${Math.random()}`))
   const [answer] = await helper($, child, home, 'measure', [[path]], token)
   if (answer?.ok === true) return { path, token, done }
+  if (child.late) await helper($, child, home, 'remove', [[path]], token)
   done()
   return null
 }
@@ -1637,18 +1760,42 @@ async function existing($: EngineInterface, targets: Target[]): Promise<Target[]
   return targets.filter((_, i) => there[i])
 }
 
-async function recoverable($: EngineInterface, target: Measured): Promise<boolean> {
-  if (/^(?:clean|checkout|restore|reset|switch|served)$/.test(target.op)) return false
-  const parent = target.path.slice(0, target.path.lastIndexOf('/') + 1)
-  const dir = target.kind === 'dir' ? target.path : parent
-  if (target.kind === 'dir' && await $.fs.exists(joinPath(dir, '.git'))) return false
-  const top = (await gitText($, dir, ['rev-parse', '--show-toplevel']))?.trimEnd()
-  const root = top && absolute(top, null, '', !!drive(dir), false)
-  if (!root) return false
-  const tracked = await gitFiles($, dir, [target.path], true)
-  if (!tracked?.length || tracked.length !== target.files) return false
-  if ((await gitText($, dir, cachedDiff([target.path]))) !== '') return false
-  return (await gitWorktreeChanges($, root, tracked, true)).length === 0
+async function recoverable($: EngineInterface, targets: readonly Measured[]): Promise<Set<Measured>> {
+  const roots = new Map<string, Map<string, Measured>>()
+  const folders = new Map<string, Measured[]>()
+  for (const target of targets) {
+    if (/^(?:clean|checkout|restore|reset|switch|served)$/.test(target.op)) continue
+    if (target.kind === 'dir' && await $.fs.exists(joinPath(target.path, '.git'))) continue
+    const parent = target.path.slice(0, target.path.lastIndexOf('/') + 1)
+    folders.set(parent, [...folders.get(parent) ?? [], target])
+  }
+  const list = [...folders]
+  for (let i = 0; i < list.length; i += 8) {
+    await Promise.all(list.slice(i, i + 8).map(async ([dir, inside]) => {
+      const [top, prefix] = (await gitText($, dir, ['rev-parse', '--show-toplevel', '--show-prefix']))?.split(/\r?\n/) ?? []
+      const root = top && absolute(top, null, '', !!drive(dir), false)
+      if (!root) return
+      const names = roots.get(root) ?? new Map<string, Measured>()
+      roots.set(root, names)
+      for (const target of inside) names.set(prefix + target.path.slice(dir.length), target)
+    }))
+  }
+  const safe = new Set<Measured>()
+  for (const [root, names] of roots) {
+    const all = [...names.keys()]
+    for (let i = 0; i < all.length; i += 60) {
+      const batch = all.slice(i, i + 60)
+      const [tracked, staged] = await Promise.all([gitFiles($, root, batch, true), gitText($, root, cachedDiff(batch))])
+      if (!tracked?.length || staged === null) continue
+      const changed = new Set([...staged.split('\0'), ...await gitWorktreeChanges($, root, tracked, true)])
+      for (const name of batch) {
+        const target = names.get(name)!
+        const under = (file: string) => file === name || file.startsWith(`${name}/`)
+        if (tracked.filter((file) => under(file.name)).length === target.files && target.files && ![...changed].some(under)) safe.add(target)
+      }
+    }
+  }
+  return safe
 }
 
 async function resolveMoves($: EngineInterface, targets: Target[]): Promise<Target[]> {
@@ -1724,9 +1871,17 @@ function listed(items: readonly string[], max = 5): string {
   return items.length > max ? `${shown} and ${items.length - max} more` : shown
 }
 
+function because(what: string, answer: JobResult | undefined): string {
+  const why = answer?.error || (answer?.ok === undefined ? 'the copy program gave no answer' : '')
+  return why ? `${what}: ${why.slice(0, 300).replace(/\.$/, '')}` : what
+}
+
 function failureNotes(failed: readonly Failed[]): string[] {
-  return unique(failed.map((f) => f.why)).map((why) =>
-    `${NOTE_PREFIX}: no backup was made for ${listed(failed.filter((f) => f.why === why).map((f) => f.path))}: ${why}.`)
+  const reasons = unique(failed.map((f) => f.why))
+  const note = (why: string, those: readonly Failed[]) => `${NOTE_PREFIX}: no backup was made for ${listed(those.map((f) => f.path))}: ${why}.`
+  const rest = failed.filter((f) => reasons.indexOf(f.why) > 4)
+  return [...reasons.slice(0, rest.length ? 4 : 5).map((why) => note(why, failed.filter((f) => f.why === why))),
+    ...(rest.length ? [note(`${reasons[4]}, and other reasons`, failed.filter((f) => reasons.indexOf(f.why) > 3))] : [])]
 }
 
 async function secretFiles($: EngineInterface, data: string, target: Measured): Promise<string[]> {
@@ -1754,43 +1909,55 @@ async function saveBackups($: EngineInterface, child: Child, home: string, targe
   const preferred = [...new Set(targets.map((target) => backupRoot(target.path, home)))].filter((root) => root !== local)
   const checked = await helper($, child, home, 'prepare', preferred.map((root) => [root]))
   const privateRoots = new Set(preferred.filter((_, i) => checked[i]?.ok === true))
-  const prepared: { target: Measured; permanent: boolean }[] = []
-  for (let i = 0; i < targets.length; i += 8) {
-    prepared.push(...await Promise.all(targets.slice(i, i + 8).map(async (target) => ({
-      target, permanent: !(await recoverable($, target).catch(() => false)),
-    }))))
-  }
-  const jobs = prepared.map(({ target, permanent }) => {
+  const inGit = recoverable($, targets).catch(() => new Set<Measured>())
+  const jobs = targets.map((target) => {
     const preferred = backupRoot(target.path, home)
     const root = privateRoots.has(preferred) ? preferred : local
     const key = entryKey(target.path)
-    return { target, permanent, key, root, priorRoot: index.entries[key]?.root, args: [target.path, ...entryDirs(root, key)] }
+    return { target, key, root, priorRoot: index.entries[key]?.root, args: [target.path, ...entryDirs(root, key)] }
   })
   const copied = await helper($, child, home, 'copy', jobs.map((job) => job.args))
+  const cut = (answer: JobResult | undefined) => answer?.ok === undefined && Date.now() >= (child.copyEnd ?? Infinity) - 100
+  const unfinished = jobs.filter((_, i) => cut(copied[i]))
   const ready = jobs.filter((job, i) => {
     if (copied[i]?.ok === true) return true
-    failed.push({ path: job.target.path, why: 'copy failed' })
+    if (unfinished.includes(job)) return false
+    failed.push({ path: job.target.path, why: because('copy failed', copied[i]) })
     return false
   })
   const swapped = await helper($, child, home, 'swap', ready.map((job) => job.args))
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const tooLate = new Promise<Set<Measured>>((done) => { timer = setTimeout(() => done(new Set()), Math.max(0, child.copyEnd! - Date.now())) })
+  const expires = await Promise.race([inGit, tooLate])
+  clearTimeout(timer)
   const written: typeof jobs = []
+  const swapCut: typeof jobs = []
   let bytes = 0
   for (let i = 0; i < ready.length; i++) {
     const job = ready[i]!
-    const { target, root, key, permanent } = job
+    const { target, root, key } = job
     const got = swapped[i]
+    if (cut(got)) { swapCut.push(job); continue }
     if (got?.ok !== true || !natural(got.bytes) || !natural(got.files)) {
-      failed.push({ path: target.path, why: got?.why === 'verify' ? 'verify failed' : 'swap failed' })
+      failed.push({ path: target.path, why: because(got?.why === 'verify' ? 'verify failed' : 'swap failed', got) })
       continue
     }
     index.entries[key] = { path: target.path, root, at: now, kind: target.kind, bytes: got.bytes,
-      files: got.files, verified: 'sha256', permanent, op: target.op }
+      files: got.files, verified: 'sha256', permanent: !expires.has(target), op: target.op }
     written.push(job)
     bytes += got.bytes
   }
+  if (unfinished.length) await helper($, child, home, 'remove', unfinished.map(({ args }) => [args[1]!]))
+  if (swapCut.length) await dropUnfinished($, child, home, swapCut)
+  child.unfinished = [...unfinished, ...swapCut].map(({ target }) => target)
   const count = written.length
   if (!count) return
-  try { await writeIndex($, child, home, index) } catch (error) {
+  const named = count <= 2 ? `: ${listed(written.map((job) => job.target.path))}` : ''
+  const copiedNote = `${NOTE_PREFIX}: backed up ${count} path${count === 1 ? '' : 's'} before this command (${displaySize(bytes)})${named}; the undo tool with backup "list" shows them.`
+  try {
+    await (child.indexing = writeIndex($, child, home, index))
+    child.saved = copiedNote
+  } catch (error) {
     const rolledBack = await helper($, child, home, 'rollback', written.map((job) => job.args))
     const stuck = written.filter((_, i) => rolledBack[i]?.ok !== true).map((job) => job.target.path)
     if (stuck.length) notes.push(`${NOTE_PREFIX}: Could not roll back the backup for ${listed(stuck)} after the index update failed.`)
@@ -1802,11 +1969,11 @@ async function saveBackups($: EngineInterface, child: Child, home: string, targe
   const removed = await helper($, child, home, 'remove', previous.map((path) => [path]))
   const left = previous.filter((_, i) => !removed[i]?.ok)
   if (left.length) notes.push(`${NOTE_PREFIX}: Could not remove the previous backup at ${listed(left)}.`)
-  notes.unshift(`${NOTE_PREFIX}: backed up ${count} path${count === 1 ? '' : 's'} before this command (${displaySize(bytes)}); the undo tool with backup "list" shows them.`)
+  notes.unshift(copiedNote)
   const stale: string[] = []
   const secret: { key: string; names: string[] }[] = []
   const unchecked: string[] = []
-  for (const { target, permanent, root, key, priorRoot, args } of written) {
+  for (const { target, root, key, priorRoot, args } of written) {
     forgetDryRuns(key)
     if (priorRoot && pathIdentity(priorRoot) !== pathIdentity(root)) {
       const removed = pathIdentity(priorRoot) === pathIdentity(local) || privateRoots.has(priorRoot)
@@ -1815,7 +1982,7 @@ async function saveBackups($: EngineInterface, child: Child, home: string, targe
         stale.push(`${target.path} could not be removed from ${priorRoot}`)
       }
     }
-    if (!permanent) continue
+    if (expires.has(target)) continue
     try {
       const names = await secretFiles($, joinPath(args[3]!, 'data'), target)
       if (names.length) secret.push({ key, names })
@@ -1857,8 +2024,9 @@ async function beforeBackup($: EngineInterface, child: Child, e: Obj): Promise<R
   const tool = String(e.tool ?? '')
   const key = JSON.stringify([e.agentId ?? '', tool, cwd, command])
   const now = Number(await $.clock.now())
-  for (const [key, expires] of refused) if (now >= expires) refused.delete(key)
-  const retried = refused.has(key)
+  for (const [key, { until }] of refused) if (now >= until) refused.delete(key)
+  const retried = refused.get(key)
+  child.key = key
   const limit = backupLimits()
   const plan = backupPlan(tool, command, cwd, home, windows, limit.patterns, await placesOf($))
   const git = await gitTargets($, home, plan)
@@ -1869,15 +2037,20 @@ async function beforeBackup($: EngineInterface, child: Child, e: Obj): Promise<R
   const paths = selected.filter(({ path, op }) => {
     if (sealedDeny({ path }) || (sealed && (within(path, sealed) || within(sealed, path)))) {
       failed.push({ path, why: 'protected key files are never copied' })
-      if (/^(?:rm|find|clean|robocopy|served)$/.test(op)) (plan.held ??= []).push(path)
+      if (REMOVES.test(op)) (plan.held ??= []).push(path)
       return false
     }
     const roots = rootsFor(path, home)
     if (roots.some((root) => within(path, root))) return false
+    if (retried?.late.includes(path)) {
+      failed.push({ path, why: 'its copy was not finished in time, and the command was sent again' })
+      return false
+    }
     if (!roots.some((root) => within(root, path))) return true
     failed.push({ path, why: 'the target contains a backup folder' })
     return false
   })
+  child.waiting = paths
   const results = await helper($, child, home, 'measure', paths.map(({ path }) => [path]))
   const measured: Measured[] = []
   for (let i = 0; i < paths.length; i++) {
@@ -1885,7 +2058,7 @@ async function beforeBackup($: EngineInterface, child: Child, e: Obj): Promise<R
     const size = results[i]
     if (size?.exists === false) continue
     if (!size || (size.kind !== 'file' && size.kind !== 'dir') || !natural(size.bytes) || !natural(size.files)) {
-      failed.push({ path: t.path, why: size?.why?.startsWith('link') ? 'a link or special file was skipped' : 'measure failed' })
+      failed.push({ path: t.path, why: size?.why?.startsWith('link') ? 'a link or special file was skipped' : because('measure failed', size) })
       continue
     }
     measured.push({ ...t, kind: size.kind, files: size.files, bytes: size.bytes })
@@ -1895,7 +2068,7 @@ async function beforeBackup($: EngineInterface, child: Child, e: Obj): Promise<R
   if (rest.length) notes.push(`${NOTE_PREFIX}: no backup was made for ${listed(rest)} (the plugin could not resolve these paths).`)
   const over = measured.filter((t) => t.bytes > limit.one)
   if (held.length && !retried) {
-    refused.set(key, now + 10 * 60_000)
+    refuseOnce(key, now)
     const words = [...held.map((word) => word.slice(0, 200)), ...over.map((t) => `${t.path} (${displaySize(t.bytes)}, more than one backup takes)`)]
     return { notes: [], deny: `${NOTE_PREFIX}: ${SUGGESTION_PREFIX}: this command deletes ${listed(words)}, which the plugin could not ` +
       'resolve or back up, so the command did not run. Write the paths out, or give the variable a literal value in the same command, and they ' +
@@ -1903,29 +2076,74 @@ async function beforeBackup($: EngineInterface, child: Child, e: Obj): Promise<R
   }
   if (!measured.length) return report()
   if (over.length && !retried) {
-    refused.set(key, now + 10 * 60_000)
+    refuseOnce(key, now)
     const sizes = listed(over.map((t) => `${t.path} (${displaySize(t.bytes)})`))
     return { notes: [], deny: `${NOTE_PREFIX}: ${SUGGESTION_PREFIX}: this command would delete or overwrite ${sizes}, ` +
       `more than the ${displaySize(limit.one)} one backup takes, so no backup was made and the command did not run. Tell the user the size and ` +
       'the paths before going on. Sending the same command again unchanged within ten minutes runs it without a backup for those paths.' }
   }
   const eligible = measured.filter((t) => t.bytes <= limit.one)
+  child.waiting = eligible
   if (!eligible.length) return report()
   const lease = await takeLease($, child, home)
   if (!lease) {
+    child.waiting = []
     failed.push(...eligible.map((t) => ({ path: t.path, why: 'the backup store is busy or unavailable' })))
     return report()
   }
   try { await saveBackups($, child, home, eligible, notes, failed) } catch (error) { notes.push(indexError(error)) }
   finally { await releaseLease($, child, home, lease) }
-  return report()
+  if (!child.unfinished?.length || child.late) return report()
+  const late = await lateReport($, child, child.unfinished)
+  notes.push(...late.notes)
+  return late.deny ? late : report()
+}
+
+function refuseOnce(key: string, now: number, late: string[] = []): void {
+  refused.set(key, { until: now + 10 * 60_000, late: [...refused.get(key)?.late ?? [], ...late] })
+}
+
+async function lateReport($: EngineInterface, child: Child, left: readonly Waiting[]): Promise<Report> {
+  const seconds = Math.round(limits.wait / 1000)
+  const sized: Waiting[] = await Promise.all(left.map(async (t) => {
+    if (t.files !== undefined) return t
+    const s: any = await Promise.resolve().then(() => $.fs.stat(t.path)).catch(() => null)
+    return { ...t, kind: s?.kind, bytes: s?.kind === 'file' ? s.size : undefined }
+  }))
+  const slow = sized.filter((t) => (t.bytes ?? 0) > SMALL || (REMOVES.test(t.op) && (t.files !== undefined || t.kind === 'dir')))
+  if (!slow.length) {
+    const why = `the copy was not finished after ${seconds} seconds, so the command ran without one`
+    return { notes: failureNotes(left.map(({ path }) => ({ path, why }))) }
+  }
+  refuseOnce(child.key!, Number(await $.clock.now()), slow.map(({ path }) => path))
+  const sizes = listed(slow.map((t) => t.bytes === undefined ? t.path : `${t.path} (${displaySize(t.bytes)})`))
+  return { notes: [], deny: `${NOTE_PREFIX}: ${SUGGESTION_PREFIX}: this command would delete or overwrite ${sizes}, and the copy was ` +
+    `not finished after ${seconds} seconds, as long as a call can wait, so no backup was made and the command did not run. Tell the user ` +
+    'the paths before going on. Sending the same command again unchanged within ten minutes runs it at once, without a backup for those paths.' }
+}
+
+async function dropUnfinished($: EngineInterface, child: Child, home: string, jobs: { args: string[]; root: string; priorRoot?: string }[]): Promise<void> {
+  const there = async (path: string) => { try { return !!(await $.fs.exists(path)) } catch { return true } }
+  const swapped: string[][] = []
+  for (const { args, root, priorRoot } of jobs) if (await there(args[2]!) || (priorRoot !== root && !(await there(args[1]!)))) swapped.push(args)
+  await helper($, child, home, 'rollback', swapped)
+  await helper($, child, home, 'remove', jobs.map(({ args }) => [args[1]!]))
 }
 
 export async function backupCall($: EngineInterface, e: Obj, next: (e: Obj) => Promise<any>): Promise<any> {
   if (sealedDeny(e)) return next(e)
   let report: Report | undefined
   const child = newChild()
-  try { report = await beforeBackup($, child, e) } catch {} finally { await closeChild($, child) }
+  child.copyEnd = Date.now() + COPY_SHARE * limits.wait
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<Report>((resolve) => { timer = setTimeout(async () => {
+    if (child.indexing) await Promise.race([child.indexing.catch(() => undefined), new Promise((done) => setTimeout(done, 1000))])
+    child.late = true
+    const left = child.saved ? child.unfinished ?? [] : child.waiting ?? [{ path: 'what this command deletes or overwrites', op: '' }]
+    const report = await lateReport($, child, left).catch((): Report => ({ notes: [] }))
+    resolve(child.saved ? { ...report, notes: [child.saved, ...report.notes] } : report)
+  }, limits.wait) })
+  try { report = await Promise.race([beforeBackup($, child, e), late]) } catch {} finally { clearTimeout(timer); await closeChild($, child) }
   if (report?.deny) return { deny: report.deny }
   const ran = await next(e)
   if (!report?.notes.length || !ran || ran.deny !== undefined) return ran
@@ -1933,7 +2151,10 @@ export async function backupCall($: EngineInterface, e: Obj, next: (e: Obj) => P
 }
 
 export function installBackup(on: any): void {
-  on('tool.call', { tool: ['Bash', 'PowerShell'] }, async ($: EngineInterface, e: Obj, next: any) => backupCall($, e, next))
+  on('tool.call', { tool: ['Bash', 'PowerShell'] }, async ($: EngineInterface, e: Obj, next: any) => backupCall($, e, (x) => {
+    if (++shellCalls === 2) void warm($)
+    return next(x)
+  }))
     .catch(($: EngineInterface, e: Obj, next: any) => next(e))
 }
 
@@ -1968,7 +2189,9 @@ async function applyUndo($: EngineInterface, child: Child, home: string, e: Obj,
   const aside = e.overwrite === true ? `${row.path}.before-restore-${at}` : ''
   const [answer] = await helper($, child, home, 'restore', [[data, row.path, aside]])
   if (answer?.ok !== true) return { result: `Could not restore backup ${key} to ${row.path}.` }
-  return { result: `Restored ${row.path} from backup ${key}.` + (answer.aside ? ` The previous path was kept at ${aside}.` : '') }
+  return { result: `Restored ${row.path} from backup ${key}.` + (!answer.aside ? ''
+    : row.op === 'mv' ? ` The command had moved another file or folder onto this path. That one is now at ${aside}, no longer at its old name: move it back from there.`
+    : ` The previous path was kept at ${aside}.`) }
 }
 
 export async function backupUndo($: EngineInterface, e: Obj): Promise<{ result: string }> {

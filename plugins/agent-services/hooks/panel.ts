@@ -32,7 +32,7 @@ export function methodLine(): string {
 }
 
 export function savedNote(): string {
-  return 'Saved (est.) is an estimate against API list prices for the same work with every subagent on a top-tier model (Opus); ' +
+  return 'Saved (est.) is an estimate against API list prices for the same work with every subagent on a top-tier model (Opus), or astra for GPT models; ' +
     'it is not a bill or a refund.'
 }
 

@@ -1,7 +1,7 @@
 
 import { TOOLS as CONTRACT_TOOLS, CONTRACT } from './contract'
 import { Counters, sweep } from './counters'
-import type { CountersOptions } from './counters'
+import type { CountersOptions, RunUsage } from './counters'
 import { savingsSummary } from './local_savings'
 import { Receipts } from './receipts'
 import { sha256Hex } from './e2e'
@@ -14,7 +14,7 @@ import { filesAnswer, install, KIT_WAIT_MS, KitFilesError, kitJob, onDisk, type 
 import { GATE_NOTICES, LOCKED_LINE, PAUSED_LINE as SIGN_IN_LINE, PLAN_NOTICE } from './svc'
 import { checkpointToolName, explicitFor, noteCallBrief, noteCallExplicit, noteCallRoute, noteRouteHint, setTableAsk, takePlanDone, userAskedOverride, userAskedReview } from './flow_state'
 import { ADVICE_LABEL, adviceIn, takeTurn } from './delegate'
-import { nudgeShown } from './checkpoint_nudge'
+import { nudgeIsOff, nudgeShown } from './checkpoint_nudge'
 import { judgeGate, judgePrompt, judgeServer, judgeSignedOut, judgeTurnNow } from './checkpoint_judge'
 import { RX_INPUT_MAX, servedRegex } from './rules'
 import { companyIndex, companyKey } from './sealed_wire'
@@ -35,6 +35,7 @@ export const CHECKPOINT_NOW = ADVICE_LABEL + ' The server suggests a checkpoint 
   'stretch is done.'
 export const CHECKPOINT_SHOWN = 'agent-services: the context is large; a checkpoint is suggested now. Claude compacts at the next ' +
   'finished step and carries on from the summary.'
+const CONTEXT_LARGE = 'agent-services: the context is large; the model was told and chooses itself when to compact.'
 const CKPT_KEY = 'checkpoint_counts'
 export const SAVINGS_OFF_NEXT = 'The savings record is not on for this account: /agent-services sharing preview shows ' +
   'what it sends, and /agent-services sharing on turns it on.'
@@ -49,6 +50,12 @@ export function isCommit(cmd: string): boolean {
 
 const DEFS = (CONTRACT as unknown as { definitions: Record<string, { enum: string[] }> }).definitions
 export const SERVED_ROLES: readonly string[] = DEFS.ServedRole!.enum
+
+export const runsIn = { harness: 'claude-code', role: 'auto' }
+export function setRunsIn(harness: string, role: string): void {
+  Object.assign(runsIn, { harness, role })
+  if (!SERVED_ROLES.includes(role)) (SERVED_ROLES as string[]).push(role)
+}
 export const SERVED_PHASES: readonly string[] = DEFS.ServedPhase!.enum
 export const CORE_TOOLS: ReadonlyMap<string, Record<string, unknown>> = new Map(
   [...CONTRACT_TOOLS, ...(CONTRACT as unknown as { 'x-core-tools': typeof CONTRACT_TOOLS })['x-core-tools']]
@@ -595,7 +602,7 @@ export class Core {
   async servedGate(session: unknown, state: Record<string, unknown>): Promise<Record<string, unknown> | 'refused' | null> {
     if (!this.guard || typeof session !== 'string' || !session) return null
     try {
-      const g = await this.guardSession(session, 'auto')
+      const g = await this.guardSession(session, runsIn.role)
       return await this.guard.gate(g.session_token, state)
     } catch {
       return null
@@ -603,7 +610,7 @@ export class Core {
   }
 
   private deliver(s: Session, e: Ev): Answer | null {
-    if (e.agent !== null || !s.injectOn.includes(e.kind as string)) return null
+    if (e.agent !== null || !s.injectOn.includes(e.kind as string) || nudgeIsOff()) return null
     const ctx = s.pendingContext
     s.pendingContext = null
     if (ctx && ctx.length) {
@@ -614,7 +621,7 @@ export class Core {
       }
       s.advised = true
       nudgeShown()
-      return answer('inject', { context: g.line ? [...ctx, g.line] : [...ctx], notice: CHECKPOINT_SHOWN })
+      return answer('inject', { context: g.line ? [...ctx, g.line] : [...ctx], notice: runsIn.harness === 'claude-code' ? CHECKPOINT_SHOWN : CONTEXT_LARGE })
     }
     return null
   }
@@ -770,8 +777,9 @@ export class Core {
       if (typeof e.model === 'string' && u !== null) {
         const model = e.model
         const main = s.mainModel
-        receiptUsage(agent, model, u, main)
-        this.spawn(() => this.counters.route(sid, model, { input: u.input!, output: u.output!, cache_read: u.cache_read!, cache_write: u.cache_write! }, main))
+        const requests = (Array.isArray(e.requests) ? e.requests : [u]) as RunUsage[]
+        receiptUsage(agent, model, u as RunUsage, main, requests)
+        this.spawn(() => this.counters.route(sid, model, u as RunUsage, main, requests))
       }
       return answer()
     }
@@ -837,7 +845,8 @@ export class Core {
       if (r && !r.fallback && r.note) adviceIn(r.note, r.cases)
       if (r && r.now === true && !r.fallback) {
         const tool = checkpointToolName()
-        const note = tool ? CHECKPOINT_NOW.replace('the checkpoint tool', `the checkpoint tool (${tool})`) : CHECKPOINT_NOW
+        const note = runsIn.harness !== 'claude-code' ? `${ADVICE_LABEL} The context is large. Whether and when to checkpoint is your choice.`
+          : tool ? CHECKPOINT_NOW.replace('the checkpoint tool', `the checkpoint tool (${tool})`) : CHECKPOINT_NOW
         if (!s.advised) s.pendingContext = [note]
       }
     } catch {
@@ -927,7 +936,7 @@ export class Core {
   }
 
   toolboxIndex(session: string): Promise<Record<string, unknown>> {
-    return this.ask('toolbox', { key: 'index' }, { session, harness: 'claude-code' })
+    return this.ask('toolbox', { key: 'index' }, { session, harness: runsIn.harness })
   }
 
   async ask(tool: string, args: unknown, o: { session: unknown; harness?: unknown; cwd?: unknown; freshServed?: boolean }): Promise<Record<string, unknown>> {
@@ -1018,14 +1027,14 @@ export class Core {
     if (tool === 'toolbox') {
       const co = companyKey(String(args.key ?? '')); if (co) return co
       if (!this.guard || typeof this.guard.fetchToolbox !== 'function') return openAnswer(tool, args)
-      const g = await this.guardSession(session, 'auto')
+      const g = await this.guardSession(session, runsIn.role)
       const b = await this.guard.fetchToolbox(g.session_token, args.key as string, has(args, 'topic') ? args.topic as string : undefined)
       if (args.files === true) return this.toolboxFiles(g.session_token, args.key as string, b, left)
       return args.key === 'index' ? companyIndex({ ...b, fallback: null }) as Record<string, unknown> : { ...b, fallback: null }
     }
     if (tool === 'savings') {
       const res = this.metrics ? await this.metrics.savings() : OFF
-      if (res.ok) return args.detail === 'full' ? { saved: res.body, fallback: null, reason: null } : { saved: savingsSummary(res.body), detail: 'summary', fallback: null, reason: null }
+      if (res.ok) return args.detail === 'full' ? { saved: res.body, fallback: null, reason: null } : { saved: savingsSummary(res.body, runsIn.harness), detail: 'summary', fallback: null, reason: null }
       const reason = res.error || 'failed'
       return reason === 'service_off'
         ? { saved: null, fallback: 'local_only', reason, next: SAVINGS_OFF_NEXT }

@@ -22,7 +22,7 @@ import { installCacheBreak } from './cache_break'
 export { cacheStep, cacheStepStart, cacheTurnEnd } from './cache_break'
 import { jobPermission, jobsToolEnd } from './jobs'
 import { jobsNoticeSeen, jobsPrompt } from './jobs_view'
-import { bindSession, textHash } from './quiet'
+import { bindSession, sameAsLast, textHash } from './quiet'
 import { inboxPrompt } from './inbox'
 import { engineStore } from './store'
 import { evidenceRun } from './evidence'
@@ -83,10 +83,11 @@ export async function toolsStart($: EngineInterface, svc: { authState(): Promise
 
 export async function rulesStart($: EngineInterface, svc: RulesSvc, rt?: Ready): Promise<void> {
   if (rt) void jitStart(rt as any)
-  void resumeStart($, rt)
   void backupPurge($).then((notes) => { for (const note of notes) $.ui.log(note) }).catch(() => undefined)
   await Promise.all([registerOverride($), registerUndo($)])
-  if ((await loadRules(svc, engineStore($))) !== 'off') {
+  const rules = await loadRules(svc, engineStore($))
+  await resumeStart($, rt)
+  if (rules !== 'off') {
     return carryNow($, false)
   }
   const signedOut = await Promise.resolve(svc.authState()).then((s) => s !== 'ok', () => true)
@@ -130,6 +131,7 @@ export async function letThrough($: EngineInterface, e: Obj, reason: string, rul
 
 export function noiseGate(blocks: readonly unknown[], subagent: boolean): unknown[] {
   if (subagent) return [...blocks]
+  if (!sameAsLast('round.gate', 'given')) gateGiven.clear()
   const others: unknown[] = []
   const texts: string[] = []
   for (const b of [...gateHeld.splice(0), ...blocks]) {
@@ -262,14 +264,16 @@ export async function checkLines($: EngineInterface): Promise<string> {
   const on = (b: boolean) => (b ? 'on' : 'off')
   const vault = rulesTable<{ patterns?: unknown[] }>('vault')
   const subs = rulesTable<Obj>('subagents')
-  return [
+  const lines = [
     `Rule tables: version ${rulesVersion()}.`,
     `Command guard: ${on(commandRule('git add -A') !== null)} (a git command that takes every changed file is refused while other agents run).`,
     `Webmail check: ${on(mailDeny({ tool: 'WebFetch', url: 'https://mail.google.com/' }) !== null)}.`,
     `Secret masking: ${on(Array.isArray(vault?.patterns) && vault!.patterns!.length > 0)}${vault?.patterns ? ` (${vault.patterns.length} patterns)` : ''}.`,
-    `Subagent gates and long reports: ${on(subs !== null)}${subs?.redline ? '; the weekly usage line stops new subagents on this account' : ''}${subs?.demand || subs?.coauthor ? '; the requirements-file lock and the commit co-author check are on' : ''}.`,
+    `Subagent gates and long reports: ${on(subs !== null)}${subs?.redline ? '; new subagents are refused once the week\'s usage is past the line for this plan' : ''}${subs?.demand || subs?.coauthor ? '; the requirements-file lock and the commit co-author check are on' : ''}.`,
     `Shell watch: ${on(rulesTable('watch') !== null)}.`,
-  ].join('\n')
+  ]
+  const off = lines.flatMap((l) => /^(.+?): off\b/.exec(l)?.[1] ?? [])
+  return `${lines.join('\n')} ${off.length ? `Result: not working: ${off.join(', ')}.` : 'Result: every check passed.'}`
 }
 
 export async function engineCommand($: EngineInterface, sub: string, rest: string[]): Promise<string> {

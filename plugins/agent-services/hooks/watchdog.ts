@@ -42,7 +42,8 @@ export type StallPlan = {
   ledger: StallLedger
 }
 
-export type KeepGoingLedger = { prompt_at: number | null; prompt_rounds: number; session_rounds: number; idle_count: number; last_work?: string | null }
+export type KeepGoingLedger = { prompt_at: number | null; prompt_rounds: number; session_rounds: number; idle_count: number; last_work?: string | null
+  answer?: string }
 export type KeepGoingInput = {
   entry: 'stop' | 'idle'
   at: number
@@ -343,6 +344,7 @@ function freshLedger(l: unknown): KeepGoingLedger {
     session_rounds: countOf(x.session_rounds, 0),
     idle_count: countOf(x.idle_count, 0),
     last_work: typeof x.last_work === 'string' ? x.last_work : null,
+    ...(x.answer ? { answer: x.answer } : {}),
   }
 }
 
@@ -397,6 +399,12 @@ export function keepGoingDue(input: KeepGoingInput): KeepGoingPlan {
     if (!k || typeof at !== 'number') return none()
     const person = typeof input.personPromptAt === 'number' ? input.personPromptAt : null
     if (person !== ledger.prompt_at) ledger = { ...ledger, prompt_at: person, prompt_rounds: 0, idle_count: 0 }
+    const open = JSON.stringify(actionableWork(input.state).items)
+    const said = (input.state as Obj | null)?.keep_going as Obj | undefined
+    const saidAt = said?.settled === true ? timeOf(said.at) : null
+    const reopened = saidAt === null || (person !== null && person > saidAt) || (timeOf((input.state as Obj).updated) ?? 0) > saidAt
+    if (!reopened) ledger = { ...ledger, answer: open }
+    if (ledger.answer === open) return none()
     const text = textOf(k.question)
     if (text === null || input.autonomy !== 'auto' || input.isSubagent === true || input.usageAlert === true) return none()
     if (typeof input.surfaces === 'number' && input.surfaces <= 0) return none()
@@ -404,13 +412,6 @@ export function keepGoingDue(input: KeepGoingInput): KeepGoingPlan {
     if (ledger.prompt_rounds >= countOf(k.prompt_rounds, 3) || ledger.session_rounds >= countOf(k.session_rounds, 10)) return none()
     const state = input.state && typeof input.state === 'object' ? input.state : null
     if (state === null) return none()
-    const kg = state.keep_going as Obj | undefined
-    if (kg?.settled === true) {
-      const settledAt = timeOf(kg.at)
-      const changed = timeOf(state.updated)
-      const reopened = settledAt === null || (person !== null && person > settledAt) || (changed !== null && changed > settledAt)
-      if (!reopened) return none()
-    }
     const work = openWork(state)
     const act = actionableWork(state)
     if (!act.items.length || act.mark === ledger.last_work) return none()

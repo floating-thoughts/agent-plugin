@@ -2,11 +2,11 @@ import type { EngineInterface } from 'claude-code'
 import { overNext, overOut, overrideActive, overrideLets } from './override'
 import { RX_INPUT_MAX, riskyPattern, rulesLive, rulesTable } from './rules'
 import { receiptHeld } from './receipt'
-import { keepGoingStop, taskNoteAgain, taskTick } from './task_wire'
+import { agentWaits, keepGoingStop, taskNoteAgain, taskTick } from './task_wire'
 import { resumeSubagentStop } from './resume'
 import { evidenceJobEnd } from './evidence'
 import { jobSubagentStop } from './jobs'
-import { reportSubagentStop } from './failure_report'
+import { reportSubagentStop, startedBy } from './failure_report'
 import { vaultMask } from './vault'
 import { NOTE_PREFIX } from './review'
 import { continueVia } from './stall'
@@ -232,7 +232,7 @@ export async function watchBash($: EngineInterface, e: Obj, next: (e: Obj) => Pr
 }
 
 async function tookMs($: EngineInterface, e: Obj, startedAt: number): Promise<number | null> {
-  return e.run_in_background === true ? null : (await $.clock.now()) - startedAt
+  return e.run_in_background === true ? null : e.asked ? 0 : (await $.clock.now()) - startedAt
 }
 
 function withHwHint(e: Obj, ran: Obj, took: number | null): Obj {
@@ -344,10 +344,13 @@ export async function watchSubagentStop($: EngineInterface, e: Obj, next: (e: Ob
   const done = await next(e)
   try {
     if (!done || done.block !== undefined || !id) return done
-    const rep = reportSubagentStop(id, String(e.last_assistant_message ?? ''))
+    const listed: Obj[] = Array.isArray(e.background_tasks) ? e.background_tasks : []
+    const waits = listed.some((y) => y && y.wakes !== false && /running|pending/i.test(String(y.status ?? '')) &&
+      (startedBy(id, String(y.id)) || autoTasks.some((x) => x.id === y.id && x.agentId === id)) && !autoTasks.some((x) => x.id === y.id && x.endsWithCaller))
+    const rep = reportSubagentStop(id, String(e.last_assistant_message ?? ''), waits)
     if (rep) return { ...done, block: rep }
     const check = selfCheck(t, id, e.background_tasks, at, await growing($, t, id, at))
-    if (check === null) {
+    if (check === null && !waits) {
       await jobSubagentStop($, id)
       await evidenceJobEnd($, id)
       await resumeSubagentStop($, e)
@@ -452,6 +455,7 @@ export async function watchTick($: EngineInterface): Promise<void> {
   }
   for (const s of plan.sends) await $.session.send({ to: { agentId: s.agentId }, text: s.text } as any).catch(() => undefined)
   const kept = table()?.kept
+  for (const x of autoTasks) if (x.agentId && !isFinished(x.id) && at - x.startedAt < timerOf(table()!).first) agentWaits(x.agentId, at)
   const still = minutesOf(table()?.stall?.auto_task_still_minutes, 10 * 60_000)
   const own = autoTasks.filter((x) => x.agentId === null || x.user === true).flatMap((x) => {
     const k = tasks.find((y) => y.id === x.id)

@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import { ensureAgentIgnore } from './agent_files'
-import { checkOf } from './brief_check'
+import { checkOf, encrypted } from './brief_check'
 import { commandsOf, programBase, programWords, shellLine, splitOutsideQuotes } from './cmdguard'
 import { sha256Hex, utf8 } from './e2e'
 import { getJob, HEAL_MS, listJobs, missWait, noticeStatus, pause, readShared, setJobStatus, writeShared, type Job, type JobNotice } from './jobs'
@@ -448,6 +448,7 @@ async function settle($: EngineInterface, job: Job): Promise<Verdict | null> {
   }
   const v = jobVerdict(seenStore, { id: job.id, check: check ?? undefined })
   if (v === null) {
+    if (check === '') return null
     const own = txt('own_word')
     if (own !== undefined && (job.status !== 'done_unverified' || job.note !== own)) await setJobStatus($, job.id, 'done_unverified', own)
     return null
@@ -473,7 +474,7 @@ export async function evidenceJobEnd($: EngineInterface, id: unknown, rt?: Ready
 export async function evidenceSpawn($: EngineInterface, agentId: unknown, prompt: unknown, rt?: Ready): Promise<void> {
   try {
     const globs = acceptanceOf(prompt)
-    const check = checkOf(prompt)
+    const check = encrypted(String(prompt)) ? '' : checkOf(prompt)
     const c = caps()
     if (!c || typeof agentId !== 'string' || !agentId || (!globs.length && check === null) || !(await signedIn(rt))) return
     if (briefs.size >= c.jobs * 5) briefs = new Map<string, Seen>()

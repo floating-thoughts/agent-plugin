@@ -1,7 +1,7 @@
 import type { DayCounters } from './counters'
 import { TOOLS as CONTRACT_TOOLS } from './contract'
-import { money } from './pyfmt'
-import { bare, priceOf, type Counts, type Entry, type Prices } from './transcripts'
+import { cmpTuple, money } from './pyfmt'
+import { bare, isGpt, priceOf, type Counts, type Entry, type Prices } from './transcripts'
 import { utf8 } from './e2e'
 
 export type RunSaving = { used: string; baseline: string; usd: number }
@@ -11,7 +11,11 @@ function aboveBaseline(model: string): boolean {
   return m.includes('fable') || m.includes('mythos')
 }
 
-function opusId(prices: Prices): string | null {
+function topId(model: string, prices: Prices): string | null {
+  if (isGpt(model, prices)) {
+    const version = (id: string): number[] => (/^gpt-([\d.]+)-astra$/.exec(id)?.[1] ?? '').split('.').map(Number)
+    return Object.keys(prices.openai).filter((id) => version(id)[0]).sort((a, b) => cmpTuple(version(b), version(a)))[0] ?? null
+  }
   const row = (prices?.models ?? []).find((r: any) => typeof r?.prefix === 'string' && r.prefix.includes('opus'))
   return row ? String(row.prefix) : null
 }
@@ -22,12 +26,15 @@ function costAt(model: string, c: Counts, prompt: number, prices: Prices): numbe
   return (c.input * p.input + c.output * p.output + c.cacheRead * p.cacheRead + c.cacheWrite5m * p.cacheWrite5m + c.cacheWrite1h * p.cacheWrite1h) / 1e6
 }
 
-function baselineCost(c: Counts, prompt: number, main: string | null, prices: Prices): number | null {
-  const opus = opusId(prices)
-  const base = opus ? costAt(opus, c, prompt, prices) : null
+const sameMaker = (a: string, b: string, prices: Prices): boolean => isGpt(a, prices) === isGpt(b, prices)
+
+function baselineCost(model: string, c: Counts, prompt: number, main: string | null, prices: Prices): number | null {
+  const top = topId(model, prices)
+  const base = top ? costAt(top, c, prompt, prices) : null
   if (base === null) return null
-  const m = main ? costAt(main, c, prompt, prices) : null
-  return m === null ? base : Math.min(base, m)
+  const m = main && sameMaker(model, main, prices) ? costAt(main, c, prompt, prices) : null
+  if (m === null) return isGpt(model, prices) ? null : base
+  return Math.min(base, m)
 }
 
 function overheadUsd(model: string, tokens: number, prices: Prices): number {
@@ -51,7 +58,7 @@ export function daySaving(route: DayCounters['route'], prices: Prices, overhead:
     const c: Counts = { input: r.input_tokens, output: r.output_tokens, cacheRead: r.cache_read_tokens, cacheWrite5m: r.cache_write_tokens, cacheWrite1h: 0 }
     const prompt = r.long ? 1e12 : 0
     const actual = costAt(r.model, c, prompt, prices)
-    const base = baselineCost(c, prompt, r.main_model ?? null, prices)
+    const base = baselineCost(r.model, c, prompt, r.main_model ?? null, prices)
     if (actual !== null && base !== null) usd += Math.max(0, base - actual)
   }
   return usd
@@ -71,15 +78,15 @@ export function runSaving(entries: Iterable<Pick<Entry, 'model' | 'counts'>>, ma
     if (aboveBaseline(e.model)) return null
     const prompt = e.counts.input + e.counts.cacheRead + e.counts.cacheWrite5m + e.counts.cacheWrite1h
     const actual = costAt(e.model, e.counts, prompt, prices)
-    const base = baselineCost(e.counts, prompt, main, prices)
+    const base = baselineCost(e.model, e.counts, prompt, main, prices)
     if (actual === null || base === null) return null
     usd += Math.max(0, base - actual)
   }
   if (used === null) return null
   usd -= overheadUsd(used, overhead, prices)
-  const opus = opusId(prices)
-  const mainCheaper = main && opus && (priceOf(main, 0, prices)?.input ?? Infinity) < (priceOf(opus, 0, prices)?.input ?? Infinity)
-  return { used: family(used), baseline: family(mainCheaper ? main! : opus ?? 'opus'), usd }
+  const top = topId(used, prices)
+  const mainCheaper = main && top && sameMaker(used, main, prices) && (priceOf(main, 0, prices)?.input ?? Infinity) < (priceOf(top, 0, prices)?.input ?? Infinity)
+  return { used: family(used), baseline: family(mainCheaper ? main! : top ?? 'opus'), usd }
 }
 
 
@@ -92,11 +99,11 @@ function hours(s: unknown): string {
   return `${(Math.round(((numOf(s) ?? 0) / 3600) * 10) / 10).toFixed(1)} h`
 }
 
-function sessionGap(r: Row): boolean {
-  return numOf(r.sessions) === 0 && ((numOf(r.agent_seconds) ?? 0) > 0)
+function sessionGap(r: Row, harness: string): boolean {
+  return harness === 'claude-code' && numOf(r.sessions) === 0 && ((numOf(r.agent_seconds) ?? 0) > 0)
 }
 
-function dayLine(r: Row): string {
+function dayLine(r: Row, harness: string): string {
   const parts: string[] = []
   for (const [k, word] of [['route_usd', 'route'], ['compact_usd', 'compact'], ['trim_usd', 'trim'], ['index_usd', 'index']] as const) {
     const v = numOf(r[k])
@@ -105,14 +112,14 @@ function dayLine(r: Row): string {
   }
   let line = `${String(r.day)}: saved ${money(numOf(r.usd) ?? 0)}${parts.length ? ` (${parts.join(', ')})` : ''}`
   if (numOf(r.api_usd) !== null) line += ` of ${money(r.api_usd)} usage`
-  if (sessionGap(r)) line += '; sessions not recorded'
-  else if (numOf(r.sessions) !== null) line += `; ${r.sessions} sessions`
+  if (sessionGap(r, harness)) line += '; sessions not recorded'
+  else if (numOf(r.sessions) !== null && (r.sessions || harness === 'claude-code')) line += `; ${r.sessions} sessions`
   if (numOf(r.subagent_runs) !== null) line += `, ${r.subagent_runs} subagents`
   if (numOf(r.agent_seconds) !== null) line += `, agent ${hours(r.agent_seconds)}`
   return line
 }
 
-export function savingsSummary(body: unknown): Row {
+export function savingsSummary(body: unknown, harness = 'claude-code'): Row {
   const b: Row = body && typeof body === 'object' && !Array.isArray(body) ? (body as Row) : {}
   const days: Row[] = Array.isArray(b.by_day) ? (b.by_day as unknown[]).filter((r): r is Row => !!r && typeof r === 'object') : []
   const out: Row = {
@@ -123,7 +130,7 @@ export function savingsSummary(body: unknown): Row {
   out.levers = levers
   const t = b.time && typeof b.time === 'object' ? (b.time as Row) : null
   if (t) out.time = { agent: hours(t.agent_seconds), concurrency_saved: hours(t.concurrent_seconds), typing: hours(t.typing_seconds), turns: t.turns ?? null }
-  out.last_7_days = days.slice(-7).map(dayLine)
+  out.last_7_days = days.slice(-7).map((r) => dayLine(r, harness))
   out.best_days = [...days]
     .filter((r) => (numOf(r.usd) ?? 0) > 0)
     .sort((x, y) => (numOf(y.usd) ?? 0) - (numOf(x.usd) ?? 0))
@@ -142,10 +149,10 @@ export function savingsSummary(body: unknown): Row {
       why: "a compaction's cost is counted on its first request after it, its saving on later requests (often the next day; never if the session ends soon)" }
   }
   if (Object.keys(losses).length) out.losses = losses
-  const gaps = days.filter(sessionGap).map((r) => String(r.day))
+  const gaps = days.filter((r) => sessionGap(r, harness)).map((r) => String(r.day))
   if (gaps.length) {
     out.notes = [`Sessions not recorded on ${gaps.slice(-6).join(', ')}${gaps.length > 6 ? ` and ${gaps.length - 6} more days` : ''} ` +
-      'despite agent time: older plugin releases left main transcripts over 4 MiB out of the record\'s session count.']
+      'despite agent time: the record counts Claude Code sessions only, and older plugin releases left main transcripts over 4 MiB out.']
   }
   out.full_view = 'Full history: savings with detail "full" (large), or the private savings page (link: /agent-services).'
   return out

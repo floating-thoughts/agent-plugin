@@ -14,6 +14,20 @@ export const CHECKPOINT_DESCRIPTION =
   '`keep` (decisions and reasons, file paths, commands, open problems, what the user asked to remember), and `next` ' +
   'comes back as a message. Use it after a finished, verified piece of work or before an unrelated task. Leave ' +
   '`next` out when the work is done or waits for the user. At most once per turn, then end the reply.'
+export const CHECKPOINT_SPEC = {
+  name: 'checkpoint',
+  description: CHECKPOINT_DESCRIPTION,
+  isDeferred: false,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      milestone: { type: 'string', description: 'The milestone just finished, in a few words' },
+      keep: { type: 'string', description: 'What the summary must preserve to carry on' },
+      next: { type: 'string', description: 'The next concrete step, sent back after the compaction; leave out when done' },
+    },
+    required: ['milestone', 'keep'],
+  },
+}
 
 type Mark = { milestone: string; keep: string; next: string; compacted?: boolean }
 type Obj = Record<string, unknown>
@@ -42,20 +56,7 @@ export async function setupCheckpoint($: EngineInterface): Promise<void> {
   } catch {}
   if (other) return setCheckpointTool(other)
   try {
-    await $.tool.register({
-      name: 'checkpoint',
-      description: CHECKPOINT_DESCRIPTION,
-      isDeferred: false,
-      inputSchema: {
-        type: 'object',
-        properties: {
-          milestone: { type: 'string', description: 'The milestone just finished, in a few words' },
-          keep: { type: 'string', description: 'What the summary must preserve to carry on' },
-          next: { type: 'string', description: 'The next concrete step, sent back after the compaction; leave out when done' },
-        },
-        required: ['milestone', 'keep'],
-      },
-    } as any)
+    await $.tool.register(CHECKPOINT_SPEC as any)
     setCheckpointTool(CHECKPOINT_TOOL)
   } catch {}
 }
@@ -81,7 +82,9 @@ export async function checkpointCall($: EngineInterface, e: Obj): Promise<{ resu
   } catch {}
   const short = tokens === null ? null : checkpointShort(tokens)
   if (short) return { result: short }
-  const milestone = str(e.milestone, 200) || 'milestone'
+  const milestone = str(e.milestone, 200)
+  const missing = [milestone ? '' : 'milestone (what was just finished)', str(e.keep, 4000) ? '' : 'keep (what the summary must preserve)'].filter(Boolean)
+  if (missing.length) return { result: `Nothing was marked: a checkpoint needs ${missing.join(' and ')}.` }
   const next = str(e.next, 2000)
   const how = servedText('checkpoint', marked !== null ? 'how_again' : 'how_first')
   const after = servedText('checkpoint', next ? 'after_next' : 'after_none')
@@ -129,13 +132,22 @@ async function compactBy($: EngineInterface, instructions: string): Promise<stri
   return text !== undefined && !/^\s*compacted\b/i.test(text) ? text.trim() : null
 }
 
+let made: string | null = null
+export function checkpointMade(): string | null {
+  const m = made
+  made = null
+  return m
+}
+
 async function compactThenResume($: EngineInterface, m: Mark): Promise<void> {
   let failure: string | null = null
   if (!m.compacted) try {
-    failure = await compactBy($, checkpointInstructions(m))
+    made = checkpointInstructions(m)
+    failure = await compactBy($, made)
   } catch (err) {
     failure = err instanceof Error ? err.message : String(err)
   }
+  if (failure !== null) made = null
   compacting = false
   try {
     if (!m.compacted) $.ui.log(failure === null ? `agent-services checkpoint "${m.milestone}": compacted.` : `agent-services checkpoint "${m.milestone}": not compacted (${failure}).`)
@@ -146,6 +158,8 @@ async function compactThenResume($: EngineInterface, m: Mark): Promise<void> {
   await continueVia($, 'checkpoint_next', 'stop', { mustSend: true })
   await $.prompt.submit({ text } as any)
 }
+
+export const checkpointGoesOn = (): boolean => !!marked?.next
 
 export async function checkpointTurnEnd($: EngineInterface, reason: unknown): Promise<void> {
   const m = marked

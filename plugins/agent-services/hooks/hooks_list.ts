@@ -12,7 +12,7 @@ export type HookRow = {
 export const HOOK_EFFECTS: Readonly<Record<string, string>> = {
   context: 'adds context for the model',
   drop: 'drops a prompt',
-  deny: 'denies a tool call or a subagent',
+  deny: 'refuses a tool call, a subagent or the end of a turn (the model is then sent back to go on)',
   rewrite: 'changes a request before it runs',
   ui: 'shows something on screen',
   process: 'runs a command on this computer',
@@ -98,7 +98,7 @@ export const HOOKS: readonly HookRow[] = [
       'counts its subagent dispatches, locally. ' +
       'With the served rule tables (signed in): browser tools and WebFetch are denied on webmail sites and on a tab seen showing one (navigating that tab away or closing it stays allowed); secrets in a tool\'s output are masked again; a subagent report longer than the served cap is saved whole in a file in the agent-services data folder and the conversation gets its opening and the file\'s path; the test-author lock denies another subagent\'s change to a test file an agent wrote in this session and, where the served rules hide test reads (product accounts: only in a project whose .agent/test-lock.json sets "hide_tests": true), another subagent\'s reads of it (a Glob, or a Grep over a folder, is not checked); a requirements file the served rules name (agent-requirements.md on product accounts), locked by a marker line among its opening lines that the served rules also give ("Status: locked" on product accounts; a file marked "Status: draft" is not locked), takes only an amendment appended at its end by the main conversation (never a shell command); on an account whose served rules include the commit check (not product accounts), a commit whose Co-Authored-By names another model than the agent runs on is denied; when the calls of the main conversation in one turn reach a count or a result size the served delegation table names, the result gets the note of that table suggesting a subagent for such work (counted in memory only). None of this sends anything.' +
       ' Run limits (signed in, not at methods level off): the first foreground Bash or PowerShell call of the main conversation with a command head from the public list asks the service about that head, once per head and session (only the head is sent; it waits at most 1 second, then goes on without an answer); when the answer says such commands are better run in the background, its note is added once to the result of a call with that head.' +
-      ' Just-in-time items (signed in, not at methods level off, main conversation): the first edit of a UI file, or a write of agent-state.md that makes it running, adds plan steps or checks every step done, asks the service once per moment and session for that moment\'s items (only the event name is sent; agent-state.md is read on this computer before and after the write); the labelled note goes with this call\'s result when it comes within 1 second, else with a later one.' +
+      ' Just-in-time items (signed in, not at methods level off, main conversation): the first edit of a UI file, or a write of agent-state.md (or of a PLAN.md or TODO.md in the project folder) that makes it running, adds plan steps or checks every step done, asks the service once per moment and session for that moment\'s items (only the event name is sent; the plan file is read on this computer before and after the write); a plan that starts running brings the run phase\'s methods with it, once; the labelled note goes with this call\'s result when it comes within 1 second, else with a later one.' +
       ' Background jobs (signed in): a subagent, workflow or shell command started in the background gets a row in the project\'s .agent/jobs.json; TaskStop marks it cancelled, a SendMessage to a finished or stalled one marks it running again, and a subagent\'s tool calls count as its signs of life (written at most every 30 seconds). Nothing of it is sent.' +
       ' The acceptance lock: it denies a subagent\'s Edit, Write, MultiEdit or NotebookEdit of a file its own brief names on ' +
       'an "acceptance:" line. The evidence gate: after a Bash or PowerShell call it keeps, in the project\'s ' +
@@ -108,11 +108,7 @@ export const HOOKS: readonly HookRow[] = [
       ' Write ownership (signed in): a subagent\'s Edit, Write, MultiEdit or NotebookEdit of a file that an open background job of another agent claims in .agent/jobs.json (its brief\'s owns: line) is denied with that job\'s id and title; the main conversation\'s edit of such a file only gets a note. A closed job, a job of this session that Claude Code no longer shows at work, a job of another session quiet for 30 minutes, an agent the plugin cannot place, the claiming agent\'s own parent or child, and a path outside the project never deny. Bash is not checked. When the last of two or more writer jobs that ran together ends, its task notification gets a note to run the checks on the combined result first. Nothing is sent.' +
       ' The path (never the content) of each file an edit tool changed is kept in memory for the handover file.' +
       ' Stuck work (signed in): when a block of up to 3 calls with the same tool and arguments repeats 3 times in a row, ' +
-      'the call\'s result gets a note (a stronger one at the next such pattern, then none); after an Agent call, when two ' +
-      'runs of the same brief failed within 2 hours, a line after the routing line names the next model tier (no model is ' +
-      'changed; not at routing off). While a model\'s circuit is open (two rate-limit or server failures of its ' +
-      'subagents within 5 minutes), that line also names the tier to use instead and when one probe may go; no model ' +
-      'is changed. Kept in memory; nothing is sent.' +
+      'the call\'s result gets a note (a stronger one at the next such pattern, then none). Kept in memory; nothing is sent.' +
       ' Change budget (signed in): a subagent\'s Edit, Write, MultiEdit or NotebookEdit is denied once its turn has changed ' +
       '12 files, made 24 edits or written 256 KiB of new text. A file already changed this turn adds no file. A single ' +
       'call larger than a whole limit passes on a fresh turn. The main conversation is never refused; it gets one note per ' +
@@ -170,8 +166,7 @@ export const HOOKS: readonly HookRow[] = [
       'the plan steps in the project (the ## Plan step lines of agent-state.md first, the old .agent/steps.json only when there are none), and keeps a note for the next turn when steps are ready to start but ' +
       'fewer subagents were dispatched, or when a foreground call ran longer than the served time.' +
       ' Signed in: a main turn whose first request read far less from the prompt cache than the previous request held ' +
-      'gets one dim line with the tokens billed again, an estimated extra cost and the likely cause; a subagent run ' +
-      'that answers closes its model\'s half-open circuit. Memory only.' +
+      'gets one dim line with the tokens billed again, an estimated extra cost and the likely cause. Memory only.' +
       ' Signed in: after a turn that ran state-changing calls, a snapshot of the working tree (git, in the background).',
     shown: 'The Artifact or ArtifactData call. The open count on the status line.',
   },
@@ -194,7 +189,7 @@ export const HOOKS: readonly HookRow[] = [
       'fully-automatic default note (one line with the working methods), one ' +
       'planning reminder at methods level ' +
       'suggest and, unless the methods level is off, a reminder to run long work in the background and the steps ' +
-      'of the plan ready to start (the ## Plan step lines of agent-state.md, or the old .agent/steps.json when there are none), the just-in-time items that are due (a resumed session, a new module or every plan step done in agent-state.md, read on this computer; the service gets only the event name, once per moment and session), and once per session the hint the routing service sent for a subagent ' +
+      'of the plan ready to start (the ## Plan step lines of agent-state.md, or the old .agent/steps.json when there are none), the just-in-time items that are due (a resumed session, a prompt or a plan step that asks for a user interface, a new module or every plan step done in agent-state.md, or in PLAN.md or TODO.md where that holds no plan, read on this computer; the service gets only the event name, once per moment and session), and once per session the hint the routing service sent for a subagent ' +
       'without a task type word, each labelled as an agent-services note. It notes locally whether ' +
       'your message asks for a review (the routing request carries only yes or no). ' +
       'With the served rule tables (signed in): choices kept for an earlier account of the same person may be moved to the signed-in account, and a one-line notice is shown once if a choice kept for another account was not moved; secrets in your prompt (API keys, tokens, private keys, passwords after key= or --password) are replaced by {{secret:NAME}} placeholders before the model sees them; the real values stay in memory for this session only, never written or sent. A long background subagent report is shortened the same way as in tool.call, and the shell watch adds its usage-limit alerts for the main conversation. A task notification closes its background job in the project\'s .agent/jobs.json, and a main prompt gets a note naming the jobs of this session whose status changed since the last prompt (not for the notification\'s own job). Once per conversation (and again after a compaction): a note ' +
@@ -382,7 +377,8 @@ export const HOOKS: readonly HookRow[] = [
     what: 'Always on. Before supported Bash or PowerShell deletes and overwrites, it keeps one verified copy per path. ' +
       'Copies go to ~/.agent-services/backups, or to <drive>:/.agent-services-backups when Windows can restrict the ' +
       'backup folder on that drive to the current user. A path over 1 GB triggers a refusal. Repeating the same call ' +
-      'within ten minutes runs it without a copy of the oversized paths. A delete whose path cannot be resolved is refused once in the same way. Sends nothing.',
+      'within ten minutes runs it without a copy of the oversized paths. The same holds for a copy that is not finished in about ' +
+      '8 seconds, as long as a call can wait; only an overwrite of 1 MB or less then runs, with a note. A delete whose path cannot be resolved is refused once in the same way. Sends nothing.',
     shown: 'A note to the model reports backups, unresolved paths, and permanently kept files with secret-like names.',
   },
   {
@@ -437,12 +433,17 @@ export const HOOKS_COUNT_NOTE =
   '/reload-plugins counts only command hooks, so it shows 0 hooks for agent-services: that is expected, not a fault. ' +
   'This list is answered by the loaded hooks module, so its hooks are registered in this session.'
 
+export type HookTable = { rows: readonly HookRow[]; also: string; note: string }
+let table: HookTable = { rows: HOOKS, also: HOOKS_ALSO, note: HOOKS_COUNT_NOTE }
+export const setHookTable = (t: HookTable): void => { table = t }
+
 export function hooksStatusLine(infoCommand: string): string {
   return `Hooks: ${HOOKS.length} active as function hooks in Claude Code's hooks module. /reload-plugins shows 0 hooks ` +
     `for agent-services because it counts only command hooks; that is expected. ${infoCommand} lists them.`
 }
 
 export function hooksText(): string {
+  const { rows: HOOKS, also: HOOKS_ALSO, note: HOOKS_COUNT_NOTE } = table
   const rows = HOOKS.map((h) =>
     `- ${h.event}${h.matcher ? ` (${h.matcher})` : ''}: ${h.what} It ${h.does.map((d) => HOOK_EFFECTS[d] ?? d).join(', ')}. ` +
     `Shown: ${h.shown}`)
@@ -450,6 +451,7 @@ export function hooksText(): string {
 }
 
 export function hooksSummary(fullCommand: string): string {
+  const { rows: HOOKS, note: HOOKS_COUNT_NOTE } = table
   const rows = HOOKS.map((h) => `- ${h.event}${h.matcher ? ` (${h.matcher})` : ''}: ${h.does.join(', ')}`)
   const legend = Object.entries(HOOK_EFFECTS).map(([k, v]) => `${k} ${v}`).join('; ')
   return `The hooks this plugin registers in Claude Code (${HOOKS.length}), each with what it may do:\n${rows.join('\n')}\n` +

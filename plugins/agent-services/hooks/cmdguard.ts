@@ -157,6 +157,8 @@ export function shellLine(words: string[]): string | null {
 function stageText(stage: Stage): string {
   const token = (value: string): string => /^[^\s"'|;&<>]+$/.test(value) ? value : JSON.stringify(value)
   const [program, ...args] = stage.words
+  const glued = /^dir((?:\/[^\s/]+)+)$/i.exec(program?.value ?? '')
+  if (glued) return ['dir', glued[1], ...args.map((a) => token(a.value))].join(' ')
   return [
     ...(program ? [stage.shell === 'powershell' ? psProgram(program.value) : shellBase(program.value), ...args.map((a) => token(a.value))] : []),
     ...stage.redirects.map((r) => r.fd + r.operator + (r.word ? ' ' + token(r.word.value) : '')),
@@ -391,6 +393,10 @@ function mailTool(e: Obj): boolean {
   return typeof e?.tool === 'string' && (rx(table()?.mail?.tools)?.test(e.tool) ?? false)
 }
 
+function pageKey(s: { tool: string; tab: string | null }): string | null {
+  return s.tab === null && s.tool.includes('__') && !/Claude_Browser__|__tabs?_/.test(s.tool) ? `${familyOf(s.tool)}:page` : null
+}
+
 export function mailDeny(e: Obj): string | null {
   try {
     const mail = table()?.mail
@@ -408,8 +414,11 @@ export function mailDeny(e: Obj): string | null {
       if (free?.test(s.tool) ?? false) {
         if (key !== null && s.history && mailEver.has(key)) seen.add(key)
         else if (key !== null && ((reset?.test(s.tool) ?? false) || /tabs_close/i.test(s.tool))) seen.delete(key)
+        else if (key === null) seen.delete(pageKey(s) ?? '')
         continue
       }
+      const page = pageKey(s)
+      if (page !== null && seen.has(page) && !/__browser_(?:close|install|resize|tabs)$/.test(s.tool)) return reason('the page it shows')
       if (key !== null && seen.has(key)) return reason(`tab ${key.slice(family.length + 1)}`)
       if (s.tab === null && key === null && onFronted(s.tool) && [...seen].some((k) => k.startsWith(`${family}:`))) {
         return reason('the fronted tab')
@@ -430,6 +439,7 @@ export function mailAfter(e: Obj, done: unknown): void {
       const key = s.tab !== null ? `${family}:${s.tab}` : onFronted(s.tool) ? fronted.get(family) ?? null : null
       if (key !== null && s.history && mailEver.has(key)) mailTabs.add(key)
       else if (key !== null && (rx(mail.tab_reset, 'i')?.test(s.tool) ?? false)) mailTabs.delete(key)
+      else if (key === null && /navigat/i.test(s.tool)) mailTabs.delete(pageKey(s) ?? '')
       if (/tabs_select|switch_to_tab/i.test(s.tool)) {
         if (s.tab !== null) fronted.set(family, `${family}:${s.tab}`)
         else fronted.delete(family)
@@ -441,7 +451,12 @@ export function mailAfter(e: Obj, done: unknown): void {
         if (fronted.get(family) === key) fronted.delete(family)
       }
     }
-    for (const t of tabsShown(JSON.stringify(done) ?? '')) {
+    const shown = JSON.stringify(done) ?? ''
+    const at = /\bpage url[\\"'*]*\s*:\s*[\\"'*]*(https?:[^\s"'`<>\\]+)/i.exec(shown)?.[1]
+    const page = at === undefined ? null : pageKey(stepsOf(e).pop() ?? { tool: '', tab: null })
+    if (page !== null && isMailUrl(at!)) mailTabs.add(page)
+    else if (page !== null) mailTabs.delete(page)
+    for (const t of tabsShown(shown)) {
       if (t.mail) mailTabs.add(`${family}:${t.id}`)
       if (t.mail) mailEver.add(`${family}:${t.id}`)
       if (t.active) fronted.set(family, `${family}:${t.id}`)

@@ -256,7 +256,7 @@ export const register: Register = (on) => {
     }), null)
     show($, spawnLine(a))
     if (a?.action === 'deny' && !(await c.stage('grant record', letThrough($, e, denyReason(a.reason), 'other', ready($), { spawn: true }), overrideLets(false)))) {
-      return { deny: denyReason(a.reason) }
+      return c.stage('refusal record', spawnDenied($, e, denyReason(a.reason), 'other', ready($)), { deny: denyReason(a.reason) })
     }
     const base: Ev = a?.action === 'rewrite' && a.set ? { ...e, model: a.set.model } : e; const brief: Ev = await c.stage('brief', briefed($, a, base), base)
     const ev: Ev = await c.stage('background rule', spawnGated(brief), brief); const spawned: Ev = await spawnRun($, e, ev, next, ready($), true, c)
