@@ -14,23 +14,24 @@ type Msg = { role?: unknown; text?: unknown; toolResults?: unknown }
 export const CONCURRENCY_EXEMPT_TYPES: readonly string[] = ['web-fetch', 'Explore', 'claude-code-guide']
 
 export const CONCURRENCY_NOTE =
-  'agent-services: this dispatch was stopped once by the concurrency plan check. Before every subagent dispatch ' +
-  '(an Agent call, or a SendMessage that adds new work to a running subagent) it looks for a concurrency plan, so ' +
-  'that independent work runs in parallel instead of one agent doing it in sequence; none was found in your recent ' +
-  'replies or in agent-state.md.\n' +
-  'To satisfy it, write the plan in your reply as a table (or one line per task with the same four fields): ' +
-  'Task | Depends on | Owns (files or scope) | How it runs (now in parallel / worktree / after X / merged by main). ' +
-  'For example:\n' +
+  'agent-services: this dispatch was stopped once by the concurrency plan check. Do this now: put the plan at the ' +
+  'top of this Agent prompt (a 4-column table Task | Depends on | Owns | How it runs, or the line "single use: ' +
+  '<reason>" for a one-part task) and send the call again; for a SendMessage, put it inside the message.\n' +
+  'Why: before every subagent dispatch (an Agent call, or a SendMessage that adds new work to a running subagent) ' +
+  'the check looks for a concurrency plan, so that independent work runs in parallel instead of one agent doing it ' +
+  'in sequence; none was found in this dispatch, your recent replies or agent-state.md. A plan in your reply text ' +
+  'alone may not be read (the reply is not always saved before the call runs), and a plan written only in thinking ' +
+  'is never read.\n' +
+  'The table: Task | Depends on | Owns (files or scope) | How it runs (now in parallel / worktree / after X / ' +
+  'merged by main). For example:\n' +
   '| Task | Depends on | Owns | How it runs |\n' +
   '| A fix failure hooks | none | plugin/hooks/failure* | now, main checkout |\n' +
   '| B dispatch check | none | plugin/hooks/dispatch* | now, worktree |\n' +
   '| C merge | A, B | shared hook manifest | after A and B, main session |\n' +
-  'Step lines with (after: ...) and (owns: ...) in agent-state.md count too. Then dispatch the independent tasks as ' +
-  'separate agents in one reply, with owned files that do not overlap; give a shared file to one owner, or use a ' +
-  'separate git worktree and merge.\n' +
-  'The surest places are step lines in agent-state.md or the plan inside the dispatch prompt itself (the table, or a ' +
-  'line "Plan: Task ...; Depends on: ...; Owns: ...; How it runs: ..."; for a SendMessage, inside the message). An ' +
-  'earlier reply\'s text may also count if it was saved; a plan written only in thinking is never read.\n' +
+  'One line works too: "Plan: Task ...; Depends on: ...; Owns: ...; How it runs: ...". The surest places are the ' +
+  'dispatch prompt itself and step lines with (after: ...) and (owns: ...) in agent-state.md; an earlier reply\'s ' +
+  'text may also count if it was saved. Dispatch the independent tasks as separate agents in one reply, with owned ' +
+  'files that do not overlap; give a shared file to one owner, or use a separate git worktree and merge.\n' +
   'To skip the check for a one-part task, start the Agent description or prompt with "single use: <reason>", or put it ' +
   'right after the leading task word ("implement single use: <reason>"); for a SendMessage, start the message with it. ' +
   'The check denies a dispatch only once: an Agent call sent again with the same description and subagent type goes ' +
