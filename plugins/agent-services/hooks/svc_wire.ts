@@ -209,11 +209,13 @@ export function defaultKind(path: string): Kind {
   if (path.startsWith('/router/')) return 'router'
   if (path.startsWith('/checkpoint/')) return 'checkpoint'
   if (path.startsWith('/limits/')) return 'run_limits'
+  if (path.startsWith('/push/')) return 'goal_push'
   if (path.startsWith('/served/')) return 'served'
   return 'daily'
 }
 
 export function ungated(route: any): boolean {
+  if (route['x-inventory']?.service === 'goal_push') return true
   if (route['x-inventory']?.service !== 'metrics') return false
   return route.method === 'GET' || route.method === 'DELETE' ||
     (route.method === 'POST' && ['/metrics/weekly-mail', '/org/summary-mail', '/privacy/consent', '/org/members',

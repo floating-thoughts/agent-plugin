@@ -46,7 +46,7 @@ type Obj = Record<string, any>
 
 const STATUSES: TaskStatus[] = ['todo', 'running', 'waiting_user', 'waiting_agent', 'delivered', 'dropped']
 const OPS = ['deliver', 'effect_begin', 'effect_done', 'keep_going', 'placeholder_add', 'placeholder_filled', 'silence', 'ask', 'answer', 'read',
-  'plan_goal', 'plan_add', 'plan_set', 'plan_run', 'decide', 'lesson', 'user_equivalent', 'report']
+  'plan_goal', 'plan_add', 'plan_set', 'plan_run', 'decide', 'lesson', 'push_start', 'push_progress', 'push_status', 'user_equivalent', 'report']
 
 const str = (v: unknown, max: number): string => (typeof v === 'string' ? v : v == null ? '' : String(v)).slice(0, max)
 const optStr = (v: unknown, max: number): string | null => (typeof v === 'string' && v ? v.slice(0, max) : null)
@@ -420,7 +420,7 @@ export function taskStateToolSpec(): { name: string; description: string; inputS
   const s = (max: number, description: string) => ({ type: 'string', maxLength: max, description })
   return {
     name: 'task_state',
-    description: "This project's local records; nothing is sent. read: open items (subagents too); every other op " +
+    description: "This project's records. Goal push ops use the service. read: open items (subagents too); every other op " +
       'is main conversation only. deliver: mark a task delivered (refused while a placeholder is open; saves a draft ' +
       'delivery report under .agent/deliveries/ and answers its path). report (subagents too): your Report blocks or ' +
       '"Expected failure:" lines for failed steps, settled like blocks in your reply and saved under .agent/reports/ ' +
@@ -430,7 +430,10 @@ export function taskStateToolSpec(): { name: string; description: string; inputS
       'stopped that was not stuck. ask / answer: a question for the user (also .agent/pending.md). plan_goal, plan_add, ' +
       'plan_set, plan_run: agent-state.md. decide: the decisions file. lesson: .agent/lessons.md. user_equivalent: once ' +
       "per project, after reading the user's rules, record a feature their own file or procedure covers; theirs wins " +
-      'there (plan: the planning gate steps aside; checkpoint: the checkpoint suggestions do). Each field names its op.',
+      'there (plan: the planning gate steps aside; checkpoint: the checkpoint suggestions do). ' +
+      'In attempt work, when the owner asks to keep working continuously or overnight, use push_start to ask once ' +
+      'with the final goal and done criteria in a confirmation dialog. push_progress records progress and evidence. ' +
+      'push_status reads the timer. Each field names its op.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -458,7 +461,11 @@ export function taskStateToolSpec(): { name: string; description: string; inputS
         after: { type: 'array', maxItems: 50, items: { type: 'string', maxLength: 40 }, description: 'plan_add: step ids it waits for' },
         owns: { type: 'array', maxItems: 50, items: { type: 'string', maxLength: 200 }, description: 'plan_add: globs of the files it changes' },
         step_status: { type: 'string', enum: ['todo', 'running', 'done'], description: 'plan_set' },
-        evidence: s(300, 'plan_set: proof for done (a command and its result, a commit)'),
+        evidence: s(1000, 'plan_set: proof for done, capped at 300 characters; push_progress: up to 1000 characters, required when goal_reached is true'),
+        goal: s(1000, 'push_start: final goal for the confirmation dialog'),
+        done_criteria: s(1000, 'push_start: observable completion criteria'),
+        progress: s(1000, 'push_progress: latest progress toward the goal'),
+        goal_reached: { type: 'boolean', description: 'push_progress: report whether the goal is reached' },
         decision: s(300, 'decide'),
         alternatives: s(200, 'decide: not taken'),
         ...(decideShare ? { share: { type: 'boolean', description: 'decide: true when the decision holds beyond this project; it is offered to your company brain, where an admin reviews it' } } : {}),
@@ -760,7 +767,7 @@ export function planEdit(text: string | null, input: unknown, mask: (t: string) 
     const at = old ? stepAt(id) : -1
     if (at < 0 || !old) return { refuse: `No step "${clip(id, 40)}" in the ## Plan of agent-state.md; plan_add adds it.` }
     const given = i.evidence === undefined || i.evidence === null ? '' : m(i.evidence, 300).replace(/\(/g, '[').replace(/\)/g, ']')
-    const ev = given || old.evidence || ''
+    const ev = given || clip(old.evidence ?? '', 300)
     const g = stepParts(lines[at]!)!
     const deps = old.deps.length ? ` (after: ${old.deps.join(', ')})` : ''
     const owns = old.owns?.length ? ` (owns: ${old.owns.join(', ')})` : ''

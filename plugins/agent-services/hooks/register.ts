@@ -4,7 +4,7 @@ import { Core, type Answer } from './core'
 import { dashboardGrant, GRANT_REASON, PUBLISH_START_WAIT_MS } from './dashboard'
 import { publishBoards } from './boss'
 import { briefed, flowAfter, flowLock, flowPrompt, flowSessionStart, flowStart, flowTurnEnd, installFlow, withPending } from './flow'; import { installConcurrency, stepWatch } from './concurrency'
-import { Guard } from './guard'
+import { Guard } from './guard'; import { goalPushPrompt, goalPushSession } from './goal_push'; import { mainTurnActivity, mainTurnRunning } from './task_wire'
 import { FLUSH_EVERY_MS, Outbox } from './outbox'; import { PANEL_EVERY_MS } from './panel'
 import { gatePlaces, holdWrite, methodsStart, planExit, planModeSeen, pushAgain, pushLessons, pushStart } from './phase'
 import { receiptIdle, receiptResetHold, receiptResolved, receiptSpawn, startReceipt } from './receipt'
@@ -190,7 +190,7 @@ async function send($: EngineInterface, kind: string, agent: string | null, fiel
 function background($: EngineInterface, r: Rt, interactive: boolean): void {
   void r.wiring.metricsTick().catch(() => undefined); mcpCheckStart($)
   void r.outbox.sweep().catch(() => undefined); void rulesStart($, r.svc, ready($)).catch(() => undefined); void sealedStart($, r)
-  void pushStart(r).then(() => methodsStart($, r, interactive)).catch(() => undefined)
+  goalPushSession($, r, mainTurnRunning); void pushStart(r).then(() => methodsStart($, r, interactive)).catch(() => undefined)
   const gate = async (): Promise<Gate> => {
     if ((await r.svc.authState()) !== 'ok') return 'closed'
     return (await r.svc.settings()).offline ? 'offline' : r.svc.gateState().reason === 'upgrade' ? 'upgrade' : 'open'
@@ -266,13 +266,13 @@ export const register: Register = (on) => {
   } finally { show($, spawnCutLine(c)) } }), o, e, 'deny') }).catch(($, e, next) => next(e))
 
   on('turn.step', async function* ($, e: Ev, next) {
-    const agent = e.agentId ?? null
+    mainTurnActivity(e); const agent = e.agentId ?? null
     const model = e.model ?? null
     const a = await send($, 'step', agent, { model })
     show($, a?.notice)
     const se: Ev = a?.action === 'rewrite' && a.set ? { ...e, ...a.set } : e; cacheStepStart(se); const step: Ev = yield* stepWatch($, se, next); cacheStep(se, step)
     show($, (await send($, 'step_end', agent, { model, usage: usage(step?.usage) }))?.notice)
-    return step
+    mainTurnActivity(e); return step
   }).catch(async function* ($, e, next) {
     return yield* next(e)
   })
@@ -324,7 +324,7 @@ export const register: Register = (on) => {
   }).catch(($, e, next) => next(e))
 
   on('prompt.submit', async ($, e: Ev, next) => {
-    const signedIn = await pastedCode($, e); if (signedIn !== null) return { drop: signedIn }
+    const stopped = await goalPushPrompt($, e); if (stopped !== null) return { drop: stopped }; const signedIn = await pastedCode($, e); if (signedIn !== null) return { drop: signedIn }
     e = await promptIn($, e, ready($)); await snapPromptStart($, e, ready($))
     const a = await send($, 'prompt', e.agentId ?? null, { origin: e.origin?.kind ?? null })
     show($, a?.notice, a?.action === 'inject')

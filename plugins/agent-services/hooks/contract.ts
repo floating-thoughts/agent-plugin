@@ -5,7 +5,7 @@ export type ToolSpec = {
   input_schema: Record<string, unknown>
 }
 
-export const CONTRACT_SHA256 = "43b0d9d63bac663ed6ef023765a2bce06f99e56365992445de816ac180e56c05"
+export const CONTRACT_SHA256 = "56d9cec176286747ce0af20b766f12c5fba56e023d5d1c7402e32ab243a52183"
 
 export const API = "svc/1" as const
 export const PREFIX = "/svc/v1" as const
@@ -331,6 +331,99 @@ export const CONTRACT = {
    "type": "string",
    "pattern": "^[0-9a-f]{64}$",
    "maxLength": 64
+  },
+  "GoalPushPath": {
+   "type": "string",
+   "minLength": 1,
+   "maxLength": 4096
+  },
+  "GoalPushClaim": {
+   "type": "string",
+   "maxLength": 21,
+   "pattern": "^wake_[0-9a-f]{16}$"
+  },
+  "GoalPushText": {
+   "type": "string",
+   "maxLength": 1000
+  },
+  "GoalPushStatus": {
+   "type": "object",
+   "properties": {
+    "push": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string",
+         "maxLength": 40
+        },
+        "project": {
+         "anyOf": [
+          {
+           "$ref": "#/definitions/GoalPushPath"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "goal": {
+         "$ref": "#/definitions/GoalPushText"
+        },
+        "done_criteria": {
+         "$ref": "#/definitions/GoalPushText"
+        },
+        "interval_s": {
+         "type": "integer",
+         "const": 10800
+        },
+        "active": {
+         "type": "boolean"
+        },
+        "created_at": {
+         "type": "number",
+         "minimum": 0
+        },
+        "last_fired_at": {
+         "type": "number",
+         "minimum": 0
+        },
+        "goal_reached": {
+         "type": "boolean"
+        },
+        "reached_evidence": {
+         "$ref": "#/definitions/GoalPushText"
+        },
+        "last_progress": {
+         "$ref": "#/definitions/GoalPushText"
+        }
+       },
+       "required": [
+        "id",
+        "project",
+        "goal",
+        "done_criteria",
+        "interval_s",
+        "active",
+        "created_at",
+        "last_fired_at",
+        "goal_reached",
+        "reached_evidence",
+        "last_progress"
+       ],
+       "additionalProperties": false
+      }
+     ]
+    }
+   },
+   "required": [
+    "push"
+   ],
+   "additionalProperties": false
   },
   "SessionMark": {
    "type": "string",
@@ -4298,6 +4391,310 @@ export const CONTRACT = {
    "x-inventory": {
     "service": "router",
     "default": "on (on by default while Services is on)",
+    "sent_to": [
+     "our_service"
+    ]
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/push/start",
+   "request": {
+    "type": "object",
+    "properties": {
+     "project": {
+      "$ref": "#/definitions/GoalPushPath"
+     },
+     "goal": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000
+     },
+     "done_criteria": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000
+     }
+    },
+    "required": [
+     "project",
+     "goal",
+     "done_criteria"
+    ],
+    "additionalProperties": false
+   },
+   "responses": {
+    "200": {
+     "$ref": "#/definitions/GoalPushStatus"
+    }
+   },
+   "errors": {
+    "403": [
+     "owner_only",
+     "not_in_plan"
+    ],
+    "422": [
+     "bad_request"
+    ]
+   },
+   "x-inventory": {
+    "service": "goal_push",
+    "default": "off (owner-only and starts after confirmation)",
+    "sent_to": [
+     "our_service"
+    ]
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/push/due",
+   "request": {
+    "type": "object",
+    "properties": {
+     "root": {
+      "$ref": "#/definitions/GoalPushPath"
+     },
+     "cwd": {
+      "$ref": "#/definitions/GoalPushPath"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   },
+   "responses": {
+    "200": {
+     "anyOf": [
+      {
+       "type": "object",
+       "properties": {
+        "due": {
+         "type": "boolean",
+         "const": true
+        },
+        "claim_id": {
+         "$ref": "#/definitions/GoalPushClaim"
+        },
+        "prompt": {
+         "type": "string",
+         "maxLength": 9000,
+         "x-served": true
+        }
+       },
+       "required": [
+        "due",
+        "claim_id",
+        "prompt"
+       ],
+       "additionalProperties": false
+      },
+      {
+       "type": "object",
+       "properties": {
+        "due": {
+         "type": "boolean",
+         "const": false
+        },
+        "next_in_s": {
+         "anyOf": [
+          {
+           "type": "integer",
+           "minimum": 1
+          },
+          {
+           "type": "null"
+          }
+         ]
+        }
+       },
+       "required": [
+        "due",
+        "next_in_s"
+       ],
+       "additionalProperties": false
+      }
+     ]
+    }
+   },
+   "errors": {
+    "403": [
+     "owner_only",
+     "not_in_plan"
+    ],
+    "422": [
+     "bad_request"
+    ]
+   },
+   "x-inventory": {
+    "service": "goal_push",
+    "default": "checks in interactive signed-in owner sessions",
+    "sent_to": [
+     "our_service"
+    ]
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/push/ack",
+   "request": {
+    "type": "object",
+    "properties": {
+     "claim_id": {
+      "$ref": "#/definitions/GoalPushClaim"
+     }
+    },
+    "required": [
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "responses": {
+    "200": {
+     "type": "object",
+     "properties": {
+      "acknowledged": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "acknowledged"
+     ],
+     "additionalProperties": false
+    }
+   },
+   "errors": {
+    "403": [
+     "owner_only",
+     "not_in_plan"
+    ],
+    "422": [
+     "bad_request"
+    ]
+   },
+   "x-inventory": {
+    "service": "goal_push",
+    "default": "after a claimed prompt is submitted",
+    "sent_to": [
+     "our_service"
+    ]
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/push/progress",
+   "request": {
+    "type": "object",
+    "properties": {
+     "progress": {
+      "$ref": "#/definitions/GoalPushText"
+     },
+     "goal_reached": {
+      "type": "boolean"
+     },
+     "evidence": {
+      "$ref": "#/definitions/GoalPushText"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   },
+   "responses": {
+    "200": {
+     "$ref": "#/definitions/GoalPushStatus"
+    }
+   },
+   "errors": {
+    "403": [
+     "owner_only",
+     "not_in_plan"
+    ],
+    "409": [
+     "no_active_push"
+    ],
+    "422": [
+     "bad_request"
+    ]
+   },
+   "x-inventory": {
+    "service": "goal_push",
+    "default": "only when the owner has started a timer",
+    "sent_to": [
+     "our_service"
+    ]
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/push/stop",
+   "request": {
+    "type": "object",
+    "properties": {
+     "typed": {
+      "type": "boolean",
+      "const": true
+     }
+    },
+    "required": [
+     "typed"
+    ],
+    "additionalProperties": false
+   },
+   "responses": {
+    "200": {
+     "type": "object",
+     "properties": {
+      "stopped": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "stopped"
+     ],
+     "additionalProperties": false
+    }
+   },
+   "errors": {
+    "403": [
+     "owner_only",
+     "not_in_plan"
+    ],
+    "422": [
+     "bad_request"
+    ]
+   },
+   "x-inventory": {
+    "service": "goal_push",
+    "default": "only on the typed stop phrase",
+    "sent_to": [
+     "our_service"
+    ]
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/push/status",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "responses": {
+    "200": {
+     "$ref": "#/definitions/GoalPushStatus"
+    }
+   },
+   "errors": {
+    "403": [
+     "owner_only",
+     "not_in_plan"
+    ],
+    "422": [
+     "bad_request"
+    ]
+   },
+   "x-inventory": {
+    "service": "goal_push",
+    "default": "on request",
     "sent_to": [
      "our_service"
     ]
