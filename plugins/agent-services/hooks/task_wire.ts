@@ -565,10 +565,10 @@ async function toMain($: EngineInterface, notes: string[], at: number): Promise<
   }
   if (!(await continueVia($, 'to_main', 'idle', { at })).ok) return
   const text = notes.join('\n\n')
-  await $.prompt.submit({ text } as any).catch(() => undefined)
+  await $.prompt.submit({ text } as any).catch(() => { for (const n of notes) queue(null, n) })
 }
 
-async function stopOne($: EngineInterface, a: StallAbort): Promise<boolean> {
+async function stopOne($: EngineInterface, a: StallAbort): Promise<boolean | null> {
   try {
     if (a.kind === 'turn') {
       stallOwnAbort(a.turnId)
@@ -579,9 +579,14 @@ async function stopOne($: EngineInterface, a: StallAbort): Promise<boolean> {
     }
     const r: any = await $.tool.call({ tool: 'TaskStop', task_id: a.kind === 'agent' ? a.agentId : a.taskId } as any)
     return !!r && r.deny === undefined && r.isError !== true
-  } catch {
-    return false
+  } catch (error) {
+    return (error as Obj)?.impossible === true ? null : false
   }
+}
+
+function unstopped(text: string): string {
+  return text.replace(/ and stopped (?:it|that subagent)\./, ' but cannot stop it here: stop it yourself if it is stuck.')
+    .replace('The plugin stops a command like this', 'This is said of a command like this').replace(' call stopped after ', ' call has run for ').replace('(judged stuck); the agent was asked', '(judged stuck; the plugin cannot stop it here); the agent is asked with its next turn')
 }
 
 export async function taskTick(
@@ -649,22 +654,26 @@ export async function taskTick(
     stallLedger = plan.ledger
     const paired = plan.notifies.length === plan.aborts.length
     const failed: string[] = []
+    const running: string[] = []
     const targets = plan.aborts.map(a => a.kind === 'turn' ? 'turn:' + a.turnId : a.kind === 'agent' ? a.agentId : a.taskId)
     for (const target of targets) receiptFlag(target)
     for (let i = 0; i < plan.aborts.length; i++) {
       const a = plan.aborts[i]!
-      if (!(await stopOne($, a))) failed.push(a.subject)
+      const stopped = await stopOne($, a)
+      if (stopped === null) running.push(a.subject)
+      if (stopped === false) failed.push(a.subject)
       else {
-        receiptResolved(targets[i]!, 'stopped')
-        if (paired) await reachNotify($, `stop:${a.subject}`, plan.notifies[i]!, REACH_ALWAYS)
+        if (stopped) receiptResolved(targets[i]!, 'stopped')
+        if (paired) await reachNotify($, `stop:${a.subject}`, stopped ? plan.notifies[i]! : unstopped(plan.notifies[i]!), REACH_ALWAYS)
       }
     }
     if (!paired && !failed.length) for (const n of plan.notifies) await reachNotify($, `stop:${n.slice(0, 80)}`, n, REACH_ALWAYS)
     const kept = (text: string) => !failed.some((s) => text.includes(s))
-    const prompts = plan.prompts.filter(kept)
+    const said = (text: string) => (running.some((s) => text.includes(s)) ? unstopped(text) : text).replace(' call "" ', ' call ')
+    const prompts = plan.prompts.filter(kept).map(said)
     if (prompts.length) await toMain($, prompts, at)
     for (const s of plan.sends) await $.session.send({ to: { agentId: s.agentId }, text: s.text } as any).catch(() => undefined)
-    for (const c of plan.contexts.filter((x) => kept(x.text))) queue(c.agentId, c.text)
+    for (const c of plan.contexts.filter((x) => kept(x.text))) queue(c.agentId, said(c.text))
   } catch {}
   try {
     await captureAgents($, listed, state)

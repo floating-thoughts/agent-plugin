@@ -17,7 +17,7 @@ export function tier(model: unknown): number | null {
 export function cheaper(routed: unknown): boolean {
   const n = tier(routed)
   if (n !== null) return n < TIERS.indexOf('opus')
-  return typeof routed === 'string' && /^gpt-[\d.]+-(?:luna|terra|sol)$/.test(routed)
+  return typeof routed === 'string' && /^(?:gpt-[\d.]+-(?:luna|terra|sol)$|(?:gemini-[\d.]+-)?flash(?:[-_]|$))/.test(routed)
 }
 
 const part = (n: number, one: string, many: string): string | null => (n > 0 ? `${count(n)} ${n === 1 ? one : many}` : null)

@@ -16,7 +16,7 @@ import { SOURCE_NOTE } from './guard'
 import { failureHintIndex } from './failure_hint'
 import { equivalentOf, parseTaskState } from './task_state'
 import { overrideLets } from './override'
-import { labelLine } from './plan_file'
+import { headingKinds, labelLine } from './plan_file'
 export { methodsStart } from './methods'
 
 export const STATE_FILE = 'agent-state.md'
@@ -71,6 +71,7 @@ export function parseState(text: string | null, kind: PlanKind = 'state'): Phase
   let fence = ''
   const closes = new Map(lines.flatMap((l, i) => { const f = /^\s*(```|~~~)[`~\s]*$/.exec(l); return f ? [[f[1]!, i] as const] : [] }))
   const own = kind === 'state' && !!m && lines.some((l) => /^\s{0,3}#{2,3}\s+plan\b/i.test(l))
+  const kindOf = headingKinds(lines)
   const loose = new Set<number>()
   const rows: string[] = []
   let first = ''
@@ -85,11 +86,12 @@ export function parseState(text: string | null, kind: PlanKind = 'state'): Phase
       let end = title.length
       while (end > 0 && title[end - 1] === '#') end--
       title = title.slice(0, end).trimEnd()
-      const t = h[1]!.length === 1 ? '' : title.toLowerCase()
+      const top = h[1]!.length === 1
+      const t = top && (kind !== 'state' || !kindOf(1, title)) ? '' : title.toLowerCase()
       section = /^goals?\b/.test(t) ? 'goal' : /^plan\b/.test(t) || !own && /^steps\b/.test(t) ? 'plan' : /^open questions?\b/.test(t) ? 'open questions'
-        : h[1]!.length === 1 ? rest : ''
+        : top ? rest : ''
       label = aside = false
-      if (h[1]!.length === 1) first ||= title
+      if (top && !t) first ||= title
       continue
     }
     if (h) continue
@@ -513,13 +515,18 @@ export class LessonPush {
     this.d = d
   }
 
-  private fetch(phases: readonly string[]): Batch {
-    return Promise.all(phases.map((p) => Promise.resolve().then(() => this.d.ask(p)).catch(() => null)))
+  private fetch(g: Group): void {
+    const b: Batch = Promise.all((g === 'plan' ? ['plan'] : RUN_PHASES).map((p) => Promise.resolve().then(() => this.d.ask(p)).catch(() => null)))
+      .then(async (a) => {
+        if (!pushVersion(a) && !(await this.d.active()) && this.batch[g] === b) this.batch[g] = null
+        return a
+      })
+    this.batch[g] = b
   }
 
   async start(): Promise<void> {
     try {
-      if (!this.batch.plan && !this.checked.has('plan') && (await this.d.active())) this.batch.plan = this.fetch(['plan'])
+      if (!this.batch.plan && !this.checked.has('plan') && (await this.d.active())) this.fetch('plan')
     } catch {
     }
   }
@@ -561,7 +568,7 @@ export class LessonPush {
     void timer.then(() => { late = true })
     if (!(await this.d.active())) return null
     const sent = await this.load()
-    if (!this.checked.has('plan') && !this.batch.plan) this.batch.plan = this.fetch(['plan'])
+    if (!this.checked.has('plan') && !this.batch.plan) this.fetch('plan')
     const now = await this.phaseNow(cwd)
     const group: Group = now === 'done' ? sent.group ?? 'plan' : now
     let changed = false
@@ -583,14 +590,14 @@ export class LessonPush {
     }
     const groups: Group[] = group === 'run' ? ['plan', 'run'] : ['plan']
     for (const g of groups) {
-      if (!this.checked.has(g) && !this.batch[g]) this.batch[g] = this.fetch(g === 'plan' ? ['plan'] : RUN_PHASES)
+      if (!this.checked.has(g) && !this.batch[g]) this.fetch(g)
     }
     const got = await Promise.all(groups.map((g) => (this.batch[g] ? Promise.race([this.batch[g]!, timer]) : undefined)))
     if (late) return null
     const answers: unknown[] = []
     groups.forEach((g, i) => {
       const a = got[i]
-      if (!a) return
+      if (!a || !this.batch[g]) return
       this.batch[g] = null
       this.checked.add(g)
       const version = pushVersion(a)

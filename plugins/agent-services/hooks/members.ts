@@ -135,6 +135,9 @@ async function change(d: MembersDeps, verb: 'add' | 'remove', email: string): Pr
   const org = orgName(b)
   const used = typeof b.seats_used === 'number' ? b.seats_used : 0
   const paid = paidOf(b)
+  const member = Array.isArray(b.members) && b.view !== 'totals' ? b.members.find((m: Obj) => String(m?.email).toLowerCase() === email.toLowerCase()) ?? null : undefined
+  if (verb === 'remove' && member === null) return `Not removed: ${email} is not a member of ${org}.`
+  if (verb === 'remove' && member?.role === 'admin') return sentence('not_removed', 'remove', paid)
   if (verb === 'add' && paid === null) return sentence('no_free_seat', 'add', null)
   const seat = `They take one of your ${paid} seats (${used} used)`
   const options = verb === 'add' ? ['Add, notice given', 'Cancel'] : ['Remove', 'Cancel']

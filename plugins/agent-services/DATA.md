@@ -187,9 +187,9 @@ Masking does not change a tool's input; a real value is put back only where a se
 
 The planning gate holds file edits (not Bash) only at `methods on`, small edits pass, and it steps aside where the `task_state` tool recorded your own plan file (`user_equivalent`). The concurrency plan check (sends nothing) stops a main-session dispatch without a plan once; resent, it runs.
 
-Override: `/agent-services override [on]` or "override plugin" in your message lets the plugin's holds pass for a turn or the session; `override allow on` (off by default, at your own risk) lets the agent start one for the workflow gates only. Each start and end goes to a local log (the last 50, your words cut to 300 characters) and the project's `audit.jsonl`; nothing is sent.
+Override: `/agent-services override [on]` or "override plugin" in your message (not in quotes or code) lets the plugin's holds pass for a turn or the session; `override allow on` (off by default, at your own risk) lets the agent start one for the workflow gates only. Each start and end goes to a local log (the last 50, your words cut to 300 characters) and the project's `audit.jsonl`; nothing is sent.
 
-Earlier versions (0.10.8, 0.10.9) could leave `telegram*.json` and `telegram-inbox.jsonl` files in `~/.agent-services`; this version does not use them, and you can delete them.
+Earlier versions (0.10.8, 0.10.9) could leave `telegram*.json` and `telegram-inbox.jsonl` files in `~/.agent-services`; unused now, you can delete them.
 
 ## 5. What comes back
 

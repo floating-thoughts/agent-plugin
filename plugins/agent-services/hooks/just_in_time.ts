@@ -21,10 +21,24 @@ export const JIT_WHY: Record<string, string> = {
   ui: 'this work has a user interface',
 }
 export const UI_FILE_RX = /\.(html?|css|scss|sass|less|jsx|tsx|vue|svelte)$/i
-export const UI_ASK_RX: readonly RegExp[] = [
+const UI_ASK_RX: readonly RegExp[] = [
   /\b(?:build|make|create|design|redesign|add|write|develop|need|want)\b|[\u505a\u5efa\u5199\u52a0]|\u8bbe\u8ba1|\u5f00\u53d1/i,
   /\b(?:web ?(?:page|site|app)s?|landing page|front-?end|user interface|UI|dashboard|HTML)\b|\u7f51\u9875|\u7f51\u7ad9|\u754c\u9762|\u524d\u7aef/i,
 ]
+const NOT_BETWEEN = '(?:of|for|in|on|about(?!\\s+page)|from|with|and|or|that|which|sure|tests?|man|docs?|wiki|manual|readme|memory|tax|paper|pdf|word)'
+const THING = '(?:pages?|forms?|screens?)\\b'
+const AFTER = '(?=\\s*(?:$|[.,;:!?()\\n]|(?:where|that|which|with|so|and|to|on|in|for|about|like|showing|please)\\b))'
+const PAPER = '(?!\\s+(?:to|in|on|for|of)\\s+(?:the|my|our|this|a)\\s+(?:[\\w-]+\\s+){0,2}(?:reports?|pdf|documents?|docs?|manual|essay|letter|slides?|book|class|contract|wiki|readme|ticket)\\b)'
+const words = (n: number) => `(?:(?!${NOT_BETWEEN}\\b)[\\w'-]+\\s+){0,${n}}`
+const UI_WORDS_RX: readonly RegExp[] = [
+  new RegExp(`\\b(?:add|build|make|create|design|redesign|develop|set up|put)\\s+${words(5)}${THING}${AFTER}${PAPER}`, 'i'),
+  new RegExp(`\\b(?:needs?|wants?|like)\\s+(?:an?|another|some|new)\\s+${words(4)}${THING}${AFTER}${PAPER}`, 'i'),
+  new RegExp(`\\b(?:add|build|make|create|write|need|want)\\b[^.;!?\\n]*\\b(?:a|another|new)\\s+${words(3)}${THING}\\s+where\\b`, 'i'),
+  /(?<!\u4e0d\u8981|\u4e0d\u7528|\u522b)(?:\u505a|\u5efa(?!\u8bae)|\u5199(?![\u7740\u7684\u4e86])|\u52a0(?![\u8f7d\u5feb\u5bc6\u901f\u5165])|\u5f04|\u641e|\u642d|\u8bbe\u8ba1|\u5f00\u53d1|\u6dfb\u52a0|\u65b0\u589e|\u5236\u4f5c|(?:\u9700\u8981|\u60f3\u8981|\u8981|\u60f3\u6709)(?:\u4e00)?[\u4e2a\u5f20\u4efd])(?:(?!\u6d4b\u8bd5|\u6587\u6863|\u62a5\u544a|\u603b\u7ed3|\u8bf4\u660e|\u811a\u672c)[^\uff0c\u3002\uff1b\uff01\uff1f,.;!?\n]){0,14}?(?:\u9875\u9762(?!\u901f\u5ea6|\u7f13\u5b58|\u52a0\u8f7d|\u6027\u80fd)|\u7f51\u7ad9|\u8868\u5355|\u9996\u9875|\u4e3b\u9875|\u5c0f\u7a0b\u5e8f|\u5c4f\u5e55(?![\u5f55\u622a\u5171\u9605])|[\u4e00-\u9fff](?<![\u5206\u7ffb\u7b2c\u51e0\u6bcf\u4e00\u4e8c\u4e24\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u767e\u534a\u6570\u591a\u4e0a\u4e0b\u5355])\u9875(?![\u9762\u7801\u6570\u7709\u811a\u8fb9]))/,
+  /(?:\u9875\u9762|\u8868\u5355|\u9996\u9875|\u4e3b\u9875)[^\uff0c\u3002\uff1b\uff01\uff1f,.;!?\n]{0,6}\u8bbe\u8ba1/,
+]
+const ASK_HEAD = 4000
+export const asksForUi = (text: string): boolean => UI_ASK_RX.every((rx) => rx.test(text)) || UI_WORDS_RX.some((rx) => rx.test(text.slice(0, ASK_HEAD)))
 export const JIT_SESSIONS_KEY = 'jit_sessions'
 export const JIT_SESSIONS = 30
 export const JIT_WAIT_MS = 1000
@@ -181,7 +195,7 @@ export async function jitPrompt(e: Obj, rt: Rt, cwd: () => Promise<string | null
       const text = await r.readText(beside)
       if (text !== null) waits.push(...noteReading(r, beside, text, true))
     }
-    if (typeof e.text === 'string' && !e.text.startsWith('<') && (e.origin?.kind ?? 'composer') === 'composer' && UI_ASK_RX.every((rx) => rx.test(e.text)) && !asked.has('ui')) {
+    if (typeof e.text === 'string' && !e.text.startsWith('<') && (e.origin?.kind ?? 'composer') === 'composer' && asksForUi(e.text) && !asked.has('ui')) {
       waits.push(ask(r, 'ui'))
     }
     const due = await take([...waits, ...[...asked].filter(([ev]) => !notes.has(ev)).map(([, p]) => p)])

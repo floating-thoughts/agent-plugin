@@ -489,9 +489,10 @@ function joined(list: string[] | undefined, flags: string): RegExp | null {
 
 export function promisedWork(text: string): string | null {
   const p = table()?.promise
-  const body = String(text ?? '').trim().slice(-RX_INPUT_MAX)
+  const said = String(text ?? '').trim().slice(-RX_INPUT_MAX)
+  const body = said.replace(/^[ \t]*>.*$/gm, '').replace(/"[^"\n]*"|\u201c[^\u201d\n]*\u201d/g, '')
   const promise = joined(p?.patterns, 'i')
-  if (!p || !promise || body === '' || joined(p.for_user, 'i')?.test(body)) return null
+  if (!p || !promise || body === '' || joined(p.for_user, 'i')?.test(said)) return null
   const m = promise.exec(body)
   if (!m) return null
   const ends = (p.ends ?? []).filter((x) => typeof x === 'string' && x !== '')

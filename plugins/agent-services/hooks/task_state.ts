@@ -1,7 +1,8 @@
 import { idParts } from './placeholders'
 import { applyAsk, askFieldsOf, askInputSchema } from './inbox'
-import { planSteps, underLabel, type PlanStep } from './plan_file'
+import { headingKinds, planSteps, underLabel, type PlanStep } from './plan_file'
 import { relText } from './reliability'
+import { stepDone } from './subagents'
 
 export type TaskStatus = 'todo' | 'running' | 'waiting_user' | 'waiting_agent' | 'delivered' | 'dropped'
 export type WaitingFor = { kind: string; ref: string; since: string }
@@ -618,6 +619,7 @@ function stepParts(line: string): string[] | null {
 
 function sectionsOf(lines: string[]): { goal: [number, number] | null; plan: [number, number] | null; named: [number, number] | null; inPlan: boolean[] } {
   const byName = underLabel()
+  const kindOf = headingKinds(lines)
   let named: [number, number] | null = null
   const out: { goal: [number, number] | null; plan: [number, number] | null; inPlan: boolean[] } = { goal: null, plan: null, inPlan: [] }
   let open: 'goal' | 'plan' | null = null
@@ -627,8 +629,7 @@ function sectionsOf(lines: string[]): { goal: [number, number] | null; plan: [nu
     if (h && h.level <= 3) {
       if (open) out[open]![1] = i
       open = null
-      const t = h.level > 1 ? h.title.toLowerCase() : ''
-      const kind = /^goals?\b/.test(t) ? 'goal' : /^(?:plan|steps)\b/.test(t) ? 'plan' : null
+      const kind = kindOf(h.level, h.title)
       plan = kind === 'plan'
       if (kind && !out[kind]) {
         out[kind] = [i, lines.length]
@@ -648,11 +649,12 @@ function gateFacts(text: string): { phase: 'planning' | 'running'; goal: string 
   const head = (lines.find((l) => l.trim() !== '') ?? '').trim()
   const m = /^phase\s*:\s*(planning|running)\s*$/i.exec(head)
   const goal: string[] = []
+  const kindOf = headingKinds(lines)
   let inGoal = false
   for (const l of lines) {
     const h = headingOf(l)
     if (h) {
-      if (h.level <= 3) inGoal = h.level > 1 && /^goals?\b/.test(h.title.toLowerCase())
+      if (h.level <= 3) inGoal = kindOf(h.level, h.title) === 'goal'
       continue
     }
     if (inGoal && l.trim()) goal.push(l.trim())
@@ -670,10 +672,10 @@ const trimLead = (ls: string[]): string[] => {
 export function planSummary(text: string | null): string {
   const steps = planSteps(text)
   if (!steps.length) return 'The plan has no step yet.'
-  const done = new Set(steps.filter((s) => s.status === 'done').map((s) => s.id))
+  const done = new Set(steps.filter((s) => stepDone(s)).map((s) => s.id))
   const rows = steps.slice(0, 30).map((s) => {
     const wait = s.deps.filter((d) => !done.has(d))
-    const how = s.status !== 'todo' ? s.status : wait.length ? `todo, waits for ${wait.join(', ')}` : 'todo, ready'
+    const how = s.status === 'done' && !done.has(s.id) ? 'done, no evidence yet' : s.status !== 'todo' ? s.status : wait.length ? `todo, waits for ${wait.join(', ')}` : 'todo, ready'
     return `- ${s.id} [${how}]: ${clip(s.text, 80)}`
   })
   const more = steps.length > 30 ? `\n- ... ${steps.length - 30} more` : ''

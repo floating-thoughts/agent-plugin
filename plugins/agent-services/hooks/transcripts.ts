@@ -19,7 +19,7 @@ export const TYPE_WORDS = [
   'deep-review', 'tests', 'merge',
 ]
 const BY_LENGTH = [...TYPE_WORDS].sort((a, b) => b.length - a.length)
-const MODEL_ID = /^(?:claude|gpt)-[a-z0-9.-]{1,60}\n?$/
+const MODEL_ID = /^(?:claude|gpt|gemini)-[a-z0-9.-]{1,60}\n?$/
 
 type Obj = Record<string, any>
 export type Prices = Obj

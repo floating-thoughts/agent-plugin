@@ -53,9 +53,9 @@ export class ToolboxPush {
         const late = {}
         const got = await Promise.race([this.pending, Promise.resolve(this.d.sleep(this.d.waitMs)).then(() => late, () => late)])
         if (got === late) return null
-        this.fetched = true
         this.pending = null
         this.block = indexBlock(got)
+        this.fetched = this.block !== null || (await this.d.active())
       }
       if (!this.block || this.sent) return null
       this.sent = true

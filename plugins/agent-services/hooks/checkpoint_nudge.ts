@@ -128,6 +128,7 @@ export function nudgeTurnEnd(now: number, contextTokens: number | null): void {
 
 export function nudgeJudgeFacts(contextTokens: number | null): JudgeFacts {
   if (userCheckpoint || nudgeIsOff()) return { pending: false, early: false, off: true }
+  if (runsIn.harness !== 'claude-code') return { pending: false, early: false }
   const min = servedInt('checkpoint', 'min_tokens', 0)
   const big = min !== null && contextTokens !== null && contextTokens >= min
   const idle = st.note === null && st.shown === null && !st.holdDue && !st.spanUsed

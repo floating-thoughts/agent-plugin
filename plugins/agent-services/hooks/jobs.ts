@@ -566,6 +566,9 @@ export function noticeStatus(status: string, summary: string): JobStatus | null 
   return null
 }
 
+export const STOPPED_LAST = 'stopped, the last its session told'
+const STOP_SETTLE_MS = 5000
+
 function noticeKind(n: JobNotice): JobKind {
   if (/^Agent\b/i.test(n.summary) || /^a[0-9a-f]{8,}$/.test(n.id ?? '')) return 'subagent'
   if (/\b(shell|command)\b/i.test(n.summary) || /^b[a-z0-9]{8}$/.test(n.id ?? '')) return 'shell'
@@ -717,6 +720,7 @@ export async function jobsNotification($: EngineInterface, text: unknown, rt?: R
     const notes = noticesOf(text)
     if (!notes.length || !(await jobsLive(rt))) return
     const session = await sessionOf($)
+    const stopped = new Map<string, string>()
     await updateJobs($, (jobs, now) => {
       let changed = false
       for (const n of notes) {
@@ -725,7 +729,9 @@ export async function jobsNotification($: EngineInterface, text: unknown, rt?: R
         const note = jobText(n.summary || `the task notification says ${n.status || 'nothing'}`, JOB_NOTE_MAX)
         if (j) {
           if (j.status === 'done_verified' && status === 'done_unverified') status = null
-          putRow(jobs, { id: j.id, last_activity_at: now, ...(n.output ? { output: n.output } : {}), ...(status ? { status, note } : {}) }, now)
+          if (j.status === 'cancelled' && status === 'cancelled') status = null
+          if (status === 'cancelled') stopped.set(j.id, note)
+          putRow(jobs, { id: j.id, last_activity_at: now, ...(n.output ? { output: n.output } : {}), ...(status ? { status, note: status === 'cancelled' ? STOPPED_LAST : note } : {}) }, now)
           changed = true
         } else if (status) {
           changed = true
@@ -738,6 +744,11 @@ export async function jobsNotification($: EngineInterface, text: unknown, rt?: R
       }
       return changed ? jobs : null
     })
+    if (stopped.size) $.clock.after(STOP_SETTLE_MS, () => updateJobs($, (jobs, now) => {
+      const settled = jobs.filter((j) => stopped.has(j.id) && j.note === STOPPED_LAST)
+      for (const j of settled) putRow(jobs, { id: j.id, note: stopped.get(j.id)! }, now)
+      return settled.length ? jobs : null
+    }))
   } catch {}
 }
 

@@ -31,8 +31,8 @@ export const CONCURRENCY_NOTE =
   '| C merge | A, B | shared hook manifest | after A and B, main session |\n' +
   'Or one line: "Plan: Task ...; Depends on: ...; Owns: ...; How it runs: ...". A one-part task skips the check with ' +
   '"single use: <reason>" at the start of the Agent description or prompt, or right after its task word ("implement ' +
-  'single use: <reason>"). The check denies a dispatch only once: send it again and it goes through (an Agent call ' +
-  'with the same description and subagent type, a SendMessage to the same recipient).'
+  'single use: <reason>"), or as its second line. The check denies a dispatch only once: send it again and it goes ' +
+  'through (an Agent call with the same description and subagent type, a SendMessage to the same recipient).'
 
 const denied: string[] = []
 const spawned: string[] = []
@@ -42,7 +42,7 @@ const str = (v: unknown): string => (typeof v === 'string' ? v : '')
 
 export function singleUse(text: unknown): boolean {
   const t = str(text).replace(/^[\s>*_`"']+/, '')
-  if (/^single[ -]use\s*:/i.test(t)) return true
+  if (/^(?:.*\n[\s>*_`"']*)?single[ -]use\s*:/i.test(t)) return true
   const word = /^([^\s:]+)\s*:?\s+([\s\S]*)$/.exec(t)
   if (!word) return false
   const w = word[1].toLowerCase()

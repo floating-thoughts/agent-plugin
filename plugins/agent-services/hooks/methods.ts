@@ -209,6 +209,7 @@ let shownHash: string | null = null
 let modelShownHash: string | null = null
 let versioned: (() => Promise<{ text: string | null; version: string }>) | null = null
 let autoTaken: string | null = null
+let servedNow: string | null = null
 let autoTold = false
 let autoRefused: string | null = null
 
@@ -423,6 +424,7 @@ async function syncApproved($: EngineInterface, got: { text: string | null; vers
   const old = await approved(io)
   const now = got.text
   if (now === null) return
+  servedNow = now
   let text: string | null = old === null ? null : renderMethods(bodyOf(old), until())
   if (old === null || !sameMethods(old, now)) {
     const pending = await io.read(PENDING_FILE)
@@ -530,6 +532,11 @@ export async function settlePending(accept: boolean, byModel = false): Promise<b
   await files.write(PENDING_FILE, '')
   await syncMethodsNow()
   return true
+}
+
+export async function keptOld(): Promise<boolean> {
+  const old = await approved().catch(() => null)
+  return old !== null && servedNow !== null && !sameMethods(old, servedNow)
 }
 
 export async function revertMethods(): Promise<{ version: string } | null> {

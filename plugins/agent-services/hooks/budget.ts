@@ -210,7 +210,7 @@ export function deferredNote(d: { job: Pick<Job, 'id' | 'title'>; rule: string; 
 }
 
 
-type Counts = { files: Set<string>; edits: number; bytes: number; state: number; told: Set<string> }
+type Counts = { files: Set<string>; edits: number; bytes: number; state: number; told: Set<string>; open: Map<string, CallSize> }
 type Placed = { parent: string | null; hashes: string[]; title: string | null; owned: number }
 const NO_DEFER: readonly string[] = ['no_tools', 'webmail', 'budget_files', 'budget_edits', 'budget_bytes', 'ownership', 'steps_claim', 'dispatch_depth', 'dispatch_cycle']
 export const defers = (rule: string, reason: string): boolean =>
@@ -239,11 +239,19 @@ function countsOf(agent: string, agentsMax: number): Counts {
   let c = counts.get(agent)
   if (!c) {
     if (counts.size >= agentsMax) counts = new Map<string, Counts>()
-    c = { files: new Set<string>(), edits: 0, bytes: 0, state: 0, told: new Set<string>() }
+    c = { files: new Set<string>(), edits: 0, bytes: 0, state: 0, told: new Set<string>(), open: new Map<string, CallSize>() }
     counts.set(agent, c)
   }
   return c
 }
+
+function usedOf(c: Counts): Used {
+  const open = [...c.open.values()]
+  const sum = (k: 'edits' | 'bytes') => open.reduce((n, s) => n + s[k], c[k])
+  return { files: new Set([...c.files, ...open.flatMap((s) => s.file ?? [])]), edits: sum('edits'), bytes: sum('bytes') }
+}
+
+const closeCall = (e: Obj): void => void counts.get(str(e.agentId) ?? '')?.open.delete(String(e.tool_use_id))
 
 function tellMain(note: string): void {
   if (!forMain.includes(note)) forMain = [...forMain, note].slice(-10)
@@ -287,8 +295,11 @@ export async function budgetCheck($: EngineInterface, e: Obj, rt?: Ready): Promi
     if (!size) return null
     const c = countsOf(agent, k.agentsMax)
     const limits = ownedLimits(k.limits, placed.get(agent)?.owned ?? 0)
-    const over = budgetOver(c, size, limits)
-    if (!over) return null
+    const over = budgetOver(usedOf(c), size, limits)
+    if (!over) {
+      if (e.tool_use_id) c.open.set(String(e.tool_use_id), size)
+      return null
+    }
     const refusal = budgetRefusal(over, limits)
     if (refusal === null) return null
     if (!c.told.has(`main:${over.what}`)) {
@@ -345,6 +356,8 @@ export async function budgetAfter($: EngineInterface, e: Obj, done: Obj, rt?: Re
     return notes.length ? { ...done, context: [...(Array.isArray(done.context) ? done.context : []), ...notes] } : done
   } catch {
     return done
+  } finally {
+    if (isObj(e)) closeCall(e)
   }
 }
 
@@ -435,6 +448,7 @@ export function budgetSpawned(e: Obj, spawned: Obj): void {
 
 export async function gateRefusal($: EngineInterface, e: Obj, rule: string, reason: string, opts: { rt?: Ready; spawn?: boolean; kind?: AuditKind } = {}): Promise<string> {
   try {
+    if (isObj(e) && opts.kind !== 'grant') closeCall(e)
     if (!isObj(e) || typeof reason !== 'string' || !reason || !(await signedIn(opts.rt))) return reason
     const spawn = opts.spawn === true
     const agent = str(spawn ? e.parentAgentId : e.agentId)

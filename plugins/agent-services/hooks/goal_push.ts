@@ -88,6 +88,10 @@ async function poll($: EngineInterface, r: Runtime, busy: () => boolean): Promis
   }
 }
 
+export function goalPushOn(): boolean {
+  return activeAccount !== null
+}
+
 export function goalPushSession($: EngineInterface, r: Runtime, busy: () => boolean): void {
   if (runtime) return
   runtime = r
@@ -172,9 +176,17 @@ async function startGoalPush($: EngineInterface, r: Runtime, account: string, in
     if (before !== generation || (await accountOf(r.store)) !== account) return 'Goal push confirmation expired.'
     asked = true
     const label = 'Start goal push (every 3 h)'
+    let isPending = false
     const choice = await $.ui.ask(`Start or replace your goal push?\n\nProject: ${project}\nFinal goal: ${goal}\nDone criteria: ${criteria}`, {
       header: 'Goal push', options: [label, 'No'],
-    }).catch(() => null)
+    }).catch((error) => {
+      isPending = error?.isPending === true
+      return null
+    })
+    if (isPending) {
+      asked = false
+      return 'The goal push has not started: it needs the user\'s answer.'
+    }
     if (choice !== label) return 'Goal push was declined.'
     if (before !== generation || (await accountOf(r.store)) !== account) return 'Goal push confirmation expired.'
     const result = await r.svc.call('POST', '/push/start', { session, project, goal, done_criteria: criteria })

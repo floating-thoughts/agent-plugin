@@ -92,7 +92,7 @@ export async function rulesStart($: EngineInterface, svc: RulesSvc, rt?: Ready):
   }
   const signedOut = await Promise.resolve(svc.authState()).then((s) => s !== 'ok', () => true)
   try {
-    $.ui.log(signedOut ? RULES_OFF_LINE : 'Command guarding and secret masking are off: the rule tables could not be fetched.')
+    $.ui.log(signedOut ? RULES_OFF_LINE : NOT_FETCHED)
   } catch {}
 }
 
@@ -258,9 +258,11 @@ export async function spawnGated(e: Obj): Promise<Obj> {
   return spawnBackground(e)
 }
 
-export async function checkLines($: EngineInterface): Promise<string> {
+const NOT_FETCHED = 'Command guarding and secret masking are off: the rule tables could not be fetched.'
+
+export async function checkLines($: EngineInterface, why?: string): Promise<string> {
   const state = rulesState()
-  if (state !== 'on') return state === 'pending' ? RULES_PENDING_LINE : RULES_OFF_LINE
+  if (state !== 'on') return state === 'pending' ? RULES_PENDING_LINE : why === undefined ? RULES_OFF_LINE : `The secret dump guard stays on. ${NOT_FETCHED} You are signed in. ${why}`.trim()
   const on = (b: boolean) => (b ? 'on' : 'off')
   const vault = rulesTable<{ patterns?: unknown[] }>('vault')
   const subs = rulesTable<Obj>('subagents')
@@ -278,5 +280,5 @@ export async function checkLines($: EngineInterface): Promise<string> {
 
 export async function engineCommand($: EngineInterface, sub: string, rest: string[]): Promise<string> {
   if (sub === 'secrets') return vaultSecrets(rest.join(' ')).join('\n')
-  return checkLines($)
+  return checkLines($, rest[0])
 }
