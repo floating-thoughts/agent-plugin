@@ -1,4 +1,5 @@
 import type { EngineInterface } from 'claude-code'
+import { overrideActive } from './override'
 import { readAutonomy } from './autonomy'
 import { sha256Hex, utf8 } from './e2e'
 import { deliverGate, fillNote, gateFiles, idParts, releaseCommandDenied, releaseCommandHit, validatePlaceholder } from './placeholders'
@@ -182,7 +183,7 @@ export async function taskStateTool($: EngineInterface, e: Obj): Promise<{ resul
       if (input.op === 'deliver' || input.op === 'placeholder_filled') {
         const gate = deliverGate(got.state, await fileTexts($, got.dir, got.state))
         if (gate.unchecked) tail = ` Note: ${gate.unchecked} more recorded file${gate.unchecked === 1 ? ' was' : 's were'} not checked for placeholder markers (only the first 50 are read); check them yourself.`
-        if (input.op === 'deliver' && !gate.ok) {
+        if (input.op === 'deliver' && !gate.ok && !overrideActive()) {
           const why = gate.reason ?? 'Not delivered: a placeholder is still open.'
           return { result: `${(await trustedState($, got.dir)) ? why : `${why} ${unverifiedLine()}`}${tail}` }
         }
@@ -207,7 +208,7 @@ export async function taskStateTool($: EngineInterface, e: Obj): Promise<{ resul
       if (!c.ok) return { result: `Not recorded: ${c.reason}` }
     }
     const proof = input.op === 'deliver' ? await deliveryCheck($) : null
-    if (proof?.refuse) return { result: proof.text }
+    if (proof?.refuse && !overrideActive()) return { result: proof.text }
     let answer = ''
     const r = await update($, (s) => {
       const res = applyOp(prep ? prep(s) : s, input, ctx)

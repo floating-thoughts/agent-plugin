@@ -26,6 +26,7 @@ import { inboxPrompt } from './inbox'
 import { engineStore } from './store'
 import { evidenceRun } from './evidence'
 import { registerUndo, undoTool } from './snapshot'
+import { overrideTool, registerOverride } from './override'
 import { ownershipContext, ownershipPrompt } from './ownership'
 import { registerTools } from './tools'
 
@@ -46,6 +47,10 @@ export function installEngines(on: any): void {
     .catch(() => ({ result: 'task_state failed inside the agent-services plugin (an unexpected error in the plugin, not in your request), so nothing was recorded. What to do: retry the same call once; if it fails again, continue with what does not need the task state and tell the user that the plugin\'s task_state tool failed (they can run /agent-services info log to see the plugin log). This answer is advice only and does not hold your turn; you may skip the task-state step for now.' }))
   on('tool.call', { tool: 'mcp__agent-services__undo' }, async ($: EngineInterface, e: Obj) => failureHint($, e, await undoTool($, e)))
     .catch(($: EngineInterface, e: Obj) => failureHint($, e, { result: 'Undo: it failed; nothing more was changed.' }))
+  on('tool.call', { tool: 'mcp__agent-services__override' }, async ($: EngineInterface, e: Obj) => overrideTool($, e))
+    .catch(() => ({ result: 'The override could not be started (an error in the plugin); nothing was changed.' }))
+  on('tool.describe', { tool: 'mcp__agent-services__override' }, async ($: EngineInterface, e: Obj, next: any) => ({ ...(await next(e)), isDeferred: true }))
+    .catch(($: EngineInterface, e: Obj, next: any) => next(e))
   on('tool.describe', { tool: 'mcp__agent-services__undo' }, async ($: EngineInterface, e: Obj, next: any) => ({ ...(await next(e)), isDeferred: true }))
     .catch(($: EngineInterface, e: Obj, next: any) => next(e))
   on('turn.start', async ($: EngineInterface, e: Obj, next: any) => {
@@ -76,7 +81,7 @@ export async function toolsStart($: EngineInterface, svc: { authState(): Promise
 export async function rulesStart($: EngineInterface, svc: RulesSvc, rt?: Ready): Promise<void> {
   if (rt) void jitStart(rt as any)
   void resumeStart($, rt)
-  await registerUndo($)
+  await Promise.all([registerOverride($), registerUndo($)])
   if ((await loadRules(svc, engineStore($))) !== 'off') {
     return carryNow($, false)
   }

@@ -1,16 +1,13 @@
 # agent-services: what it sends, keeps and does
 
-This note ships with the plugin: `/agent-services info data` shows a short summary with the section names,
-`/agent-services info data full` this whole note (the setup tool answers the same two words).
-`/agent-services info hooks` lists the hooks the plugin registers (`info hooks full` with what each does), and
-`/agent-services info log` shows the request log on this computer: each request as sent, with its answer (written to
-disk every few seconds, so the last seconds can be missing).
+`/agent-services info data [full]` shows this note (short or whole), `info hooks [full]` the hooks, and `info log`
+the request log on this computer: each request as sent, with its answer (the last few seconds can be missing).
 
 ## In short
 
 - agent-services is a paid service and needs a sign-in. Signed out, or when the sign-in fails, the plugin sends
   nothing (except a sign-in you start), holds no edit, changes no subagent, gives the model no notes and loads only
-  the setup and undo tools; a sign-in hint shows; Claude Code works as usual.
+  the setup, undo and override tools; a sign-in hint shows; Claude Code works as usual.
 - Signed in, it sends small, fixed-format requests: counts, flags, ids and hashes, never your prompts, code, file
   contents, paths or tool output. The service answers and then discards them, apart from the records in section 2.
   It keeps counts, ids, your account, the daily usage summaries (only after you turn them on) and IP addresses
@@ -141,14 +138,14 @@ None of this is sent, except as listed in section 1.
 
 | Where | What |
 |---|---|
-| Claude Code's plugin store (a JSON file under `~/.claude`) | the sign-in credential in plain text (token, next token during a rotation, device key; any program running as you can read it), account and device id, plan; your choices and switches (the savings record, setup done, the methods and routing levels, allowed models, the band's explanations, automatic updates, automatic methods approval with its last five approvals: time, version, text hashes, by whom; a "Don't ask again" to either offer); the last copy of the two served reliability tables (deleted at sign-out); the key for the project hash; day and checkpoint counters, cached savings figures; session ids and times to tell a resumed or ended session; the alert gate; the key and last mac of the local refusal log; each choice is kept for each account that signed in here (an autonomy choice an earlier version kept is no longer read); last 20 sign-outs (`info signouts`) |
+| Claude Code's plugin store (a JSON file under `~/.claude`) | the sign-in credential in plain text (token, next token during a rotation, device key; any program running as you can read it), account and device id, plan; your choices and switches (the savings record, setup done, the methods and routing levels, allowed models, the band's explanations, automatic updates, automatic methods approval with its last five approvals: time, version, text hashes, by whom; a "Don't ask again" to either offer); the last copy of the two served reliability tables (deleted at sign-out); the key for the project hash; day and checkpoint counters, cached savings figures; session ids and times to tell a resumed or ended session; the alert gate; the key and last mac of the local refusal log; each choice is kept for each account that signed in here; last 20 sign-outs (`info signouts`) |
 | `~/.agent-services/services/device.json` | this computer's device id (not a sign-in on its own); a reinstall of the plugin keeps it |
 | `~/.agent-services/services/outbox/<day>-<session>.jsonl` | the request log: each request as sent (codes, tokens and member emails blanked) and its answer, and each call the model made to this plugin's tools; 90 days, at most 2 MiB a file |
 | `~/.agent-services/dashboard/`, `boss/`, `services/*.json` | your savings page (an admin's board) and its publish state; `plugin-update.json` (the update check and the automatic update's last try and failures; in the plugin's data folder if Claude Code gives one); `asked.json` (when a setup question was last asked); `time-days.json` (per-day usage figures) |
 | `~/.agent-services/methods.md` and its sibling files | the working-methods text, the pending, last seen and previous texts, and up to five earlier approved texts (`methods.approved.1.md` to `.5.md`) |
 | `~/.agent-services/kits/<key>/<version>/` | the files of a toolbox pack version, downloaded only when the model calls the `toolbox` tool with `files` true. Each file's path, size and SHA-256 is checked before writing; a saved version is never overwritten. The plugin never runs or installs these files; Claude runs a script only with its own tools, under your permissions. The request log keeps paths, sizes and SHA-256, not its content. `/agent-services remove` empties these files |
 | `~/.claude/CLAUDE.md` | one marked line importing `methods.md`, only at `methods on` |
-| `.agent/` in a project | written by the plugin: `task-state.json` and `.md` (tasks, side effects by key, placeholders, your open questions), `jobs.json` (background jobs: id, kind, first 120 characters of the description, status, times), `evidence.json` (test and build runs: program name, pass or fail, times, a hash of the command), `audit.jsonl` (one hashed line per refusal of the plugin's rules, no command or text), `handover.md`, and a `.gitignore` (only when `.agent/` has none). Appended only by the `task_state` tool: `lessons.md` (op `lesson`) and `pending.md` (op `ask` adds a line; op `answer` ticks it and adds the answer). Read only: `test-lock.json` and `steps.json`; the `deliver` draft runs read-only git commands. Nothing of it is sent |
+| `.agent/` in a project | written by the plugin: `task-state.json` and `.md` (tasks, side effects by key, placeholders, your open questions, the features your own rules cover), `jobs.json` (background jobs: id, kind, first 120 characters of the description, status, times), `evidence.json` (test and build runs: program name, pass or fail, times, a hash of the command), `audit.jsonl` (one hashed line per refusal of the plugin's rules, no command or text), `handover.md`, and a `.gitignore` (only when `.agent/` has none). Appended only by the `task_state` tool: `lessons.md` (op `lesson`) and `pending.md` (op `ask` adds a line; op `answer` ticks it and adds the answer). Read only: `test-lock.json` and `steps.json`; the `deliver` draft runs read-only git commands. Nothing of it is sent |
 | `agent-state.md` in a project | read: the plan (a line per step with its dependencies and optional `owns:` file globs) and the phase; written only by the `task_state` plan ops (`plan_goal` the goal, `plan_add` and `plan_set` one step line, `plan_run` the first line), every other line kept |
 | `decisions.md` in a project (`notes.md` when only that exists) | one line appended each time Claude calls `task_state` op `decide`; never rewritten |
 | `refs/agent-services/snap/<id>` in a project's git repository | working-tree snapshots taken when a prompt of yours starts (labelled in the undo list by the prompt's first 60 characters, secrets masked), before background subagents start and after turns that changed state; the newest 50 kept; never pushed by a normal branch push (a `git push --mirror` would send them) |
@@ -169,11 +166,11 @@ masked error text against the project's `.agent/lessons.md` and the session's to
 its result. A `no-tools:` line in a subagent's brief is kept in memory and its calls of those tools
 are refused (a guard against slips, not a security boundary).
 
-Masking does not change a tool's input. Where a served rule allows putting the real value back (off in Claude Code), it goes only into shell commands and file writes (Bash, PowerShell, Write, Edit, MultiEdit, NotebookEdit), never web, browser, MCP or subagent calls.
+Masking does not change a tool's input; a real value is put back only where a served rule allows it (off in Claude Code), and only into shell commands and file writes.
 
-The planning gate holds file edits (Edit, Write, MultiEdit, NotebookEdit) only at `methods on`; an Edit of at most the number of changed lines that verdict names passes. It does not cover Bash.
+The planning gate holds file edits (not Bash) only at `methods on`, small edits pass, and it steps aside where the `task_state` tool recorded your own plan file (`user_equivalent`). The concurrency plan check (sends nothing) stops a main-session dispatch without a plan once; resent, it runs.
 
-The concurrency plan check (`concurrency.ts`, sends nothing) stops a main-session dispatch (Agent, or SendMessage adding work) once when no plan is found; resent, it runs. "single use:" skips it; session replies and subagents pass.
+Override: `/agent-services override [on]` or "override plugin" in your message lets the plugin's holds pass for a turn or the session; `override allow on` (off by default, at your own risk) lets the agent start one for the workflow gates only. Each start and end goes to a local log (the last 50, your words cut to 300 characters) and the project's `audit.jsonl`; nothing is sent.
 
 Earlier versions (0.10.8, 0.10.9) could leave `telegram*.json` and `telegram-inbox.jsonl` files in `~/.agent-services`; this version does not use them, and you can delete them.
 
@@ -186,7 +183,7 @@ asked, the routing table as text); checkpoint timing and turn advice (short line
 just-in-time items (text, each checked against its SHA-256 and cleaned of invisible characters); toolbox packs;
 savings, report and activity figures; the company summary for admins; the rule tables with the support address (only
 for a signed-in account with an active license; held in memory, shown by `/agent-services`); and switches.
-Served methods are plain text you can read and quote within your own organisation. Served content (methods, rule tables, toolbox packs and kits) carries a copyright notice (Copyright Yi Zhang, all rights reserved), is confidential and is licensed for internal use only under the terms. The request log keeps each item's id and SHA-256 but not its text. At level `on`, served text that differs from the approved text waits in `methods.pending.md`; once per session the model is told to sum up the change for you and say that `/agent-services methods approve` takes it; until then the approved text stays in use. The plugin no longer asks or keeps an autonomy choice; one an earlier version kept is ignored, and fully automatic work is the default. Advice the service writes for one turn is not part of the approved methods text.
+Served methods are plain text you can read and quote within your own organisation. Served content (methods, rule tables, toolbox packs and kits) carries a copyright notice (Copyright Yi Zhang, all rights reserved), is confidential and is licensed for internal use only under the terms. The request log keeps each item's id and SHA-256 but not its text. At level `on`, served text that differs from the approved text waits in `methods.pending.md`; once per session the model is told to sum up the change for you and say that `/agent-services methods approve` takes it; until then the approved text stays in use. Advice the service writes for one turn is not part of the approved methods text.
 
 ## 6. What you can turn off
 

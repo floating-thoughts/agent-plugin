@@ -28,10 +28,13 @@ export type Placeholder = {
 export type KeepGoing = { rounds: number; settled: boolean; at: string | null; waiting: string[]; next: string | null }
 export type Silenced = { subject: string; reason: string; at: string; session: string; untrusted?: true }
 export type StepsSummary = { total: number; done: number; ready: string[]; at: string }
+export type Equivalent = { where: string; at: string }
+export const EQUIVALENT_FEATURES = ['plan', 'open_questions', 'lessons', 'checkpoint', 'review', 'requirements', 'routing']
 export type TaskState = {
   v: 1; rev: number; updated: string; tasks: Task[]; effects: Effect[]; questions: Question[]
   placeholders: Placeholder[]; keep_going: KeepGoing; silenced: Silenced[]; steps: StepsSummary | null
   untrusted?: true
+  equivalents?: Record<string, Equivalent>
 }
 export type OpCtx = {
   now: string; session: string; mask: (text: string) => string; subagent?: boolean
@@ -43,7 +46,7 @@ type Obj = Record<string, any>
 
 const STATUSES: TaskStatus[] = ['todo', 'running', 'waiting_user', 'waiting_agent', 'delivered', 'dropped']
 const OPS = ['deliver', 'effect_begin', 'effect_done', 'keep_going', 'placeholder_add', 'placeholder_filled', 'silence', 'ask', 'answer', 'read',
-  'plan_goal', 'plan_add', 'plan_set', 'plan_run', 'decide', 'lesson']
+  'plan_goal', 'plan_add', 'plan_set', 'plan_run', 'decide', 'lesson', 'user_equivalent']
 
 const str = (v: unknown, max: number): string => (typeof v === 'string' ? v : v == null ? '' : String(v)).slice(0, max)
 const optStr = (v: unknown, max: number): string | null => (typeof v === 'string' && v ? v.slice(0, max) : null)
@@ -136,7 +139,22 @@ function normState(o: Obj): TaskState {
       .map((s) => ({ subject: str(s.subject, 200), reason: str(s.reason, 200), at: str(s.at, 40), session: str(s.session, 80), ...(s.untrusted === true ? { untrusted: true as const } : {}) })),
     steps: st ? { total: Number(st.total) || 0, done: Number(st.done) || 0, ready: arr(st.ready).map((r) => str(r, 40)).slice(0, 20), at: str(st.at, 40) } : null,
     ...(o.untrusted === true ? { untrusted: true as const } : {}),
+    ...normEquivalents(o.equivalents),
   }
+}
+
+function normEquivalents(v: unknown): { equivalents?: Record<string, Equivalent> } {
+  if (!isObj(v)) return {}
+  const out: Record<string, Equivalent> = {}
+  for (const f of EQUIVALENT_FEATURES) {
+    const e = v[f]
+    if (isObj(e) && typeof e.where === 'string' && e.where) out[f] = { where: str(e.where, 300), at: str(e.at, 40) }
+  }
+  return Object.keys(out).length ? { equivalents: out } : {}
+}
+
+export function equivalentOf(state: TaskState | null | undefined, feature: string): string | null {
+  return state?.equivalents?.[feature]?.where || null
 }
 
 export function parseTaskState(text: string): { state: TaskState } | { error: 'corrupt' | 'newer' } {
@@ -186,6 +204,11 @@ export function mergeStates(mine: TaskState, theirs: TaskState): TaskState {
     silenced: unionBy(a.silenced, b.silenced, (s) => `${s.session}\n${s.subject}`, (x, y) => (later(y.at, x.at) ? y : x)),
     steps: !a.steps ? b.steps : !b.steps ? a.steps : later(b.steps.at, a.steps.at) ? b.steps : a.steps,
     ...(a.untrusted || b.untrusted ? { untrusted: true as const } : {}),
+    ...normEquivalents(Object.fromEntries(EQUIVALENT_FEATURES.map((f) => {
+      const x = a.equivalents?.[f]
+      const y = b.equivalents?.[f]
+      return [f, !x ? y : !y ? x : later(y.at, x.at) ? y : x]
+    }))),
   }
 }
 
@@ -397,57 +420,52 @@ export function taskStateToolSpec(): { name: string; description: string; inputS
   const s = (max: number, description: string) => ({ type: 'string', maxLength: max, description })
   return {
     name: 'task_state',
-    description: "Record and read this project's task state (.agent/task-state.json and .md, kept on this computer; " +
-      'nothing is sent to the service). op read: the open items. deliver: mark a task delivered with a summary (refused ' +
-      'while a placeholder is open). effect_begin / effect_done: record a side effect (deploy, push, publish, send) by a ' +
-      'stable key before and after it runs; effect_begin answers when that key was already executed, so it never runs ' +
-      'twice. keep_going: answer the keep-going check. placeholder_add / placeholder_filled: record a stand-in value ' +
-      'marked AGENT_PLACEHOLDER(<id>) in code and its replacement. silence: a subject the plugin stopped that was not ' +
-      'stuck, so it is not stopped again this session. ask: a question for the user (text), with 2-6 options, the answer ' +
-      'you prefer, one line why, and needs_user (false: you go ahead with your preference and the user may object); ' +
-      'answer: record the user\'s answer to a question. ask also appends the question\'s line to .agent/pending.md and ' +
-      'answer ticks it. Project files, written in the format agent-services reads (append only where noted): ' +
-      'plan_goal (text) sets the ## Goal of agent-state.md; plan_add (id, text, after, owns) adds a ## Plan step or ' +
-      'updates the step with that id; plan_set (id, step_status, evidence) marks a step todo, running or done; plan_run ' +
-      'sets `phase: running` once a goal and a step exist; decide (decision, reason, alternatives, undo) appends one line ' +
-      'to the project\'s decisions file; lesson (grade, symptom, cause, next, context) appends a paragraph to .agent/lessons.md. deliver ' +
-      'also returns a draft delivery report from the records (diff, test runs, decisions, review job). Only the main ' +
-      'conversation can change the state or these files.',
+    description: "This project's local records; nothing is sent. read: open items (subagents too); every other op " +
+      'is main conversation only. deliver: mark a task delivered (refused while a placeholder is open; answers a draft ' +
+      'delivery report). effect_begin / effect_done: a side effect (deploy, push, publish, send) by a stable key; ' +
+      'effect_begin answers when that key already ran, so it never runs twice. keep_going: answer the keep-going check. ' +
+      'placeholder_add / placeholder_filled: an AGENT_PLACEHOLDER(<id>) stand-in in code. silence: a subject the plugin ' +
+      'stopped that was not stuck. ask / answer: a question for the user (also .agent/pending.md). plan_goal, plan_add, ' +
+      'plan_set, plan_run: agent-state.md. decide: the decisions file. lesson: .agent/lessons.md. user_equivalent: once ' +
+      "per project, after reading the user's rules, record a feature their own file or procedure covers; theirs wins " +
+      'there (plan: the planning gate steps aside; checkpoint: the checkpoint suggestions do). Each field names its op.',
     inputSchema: {
       type: 'object',
       properties: {
         op: { type: 'string', enum: [...OPS], description: 'The operation' },
-        task: s(40, 'deliver: the task id (default: the one open task, else a new one)'),
-        title: s(200, 'deliver: the task title when it is new'),
-        summary: s(600, 'deliver: what was delivered'),
-        files: { type: 'array', maxItems: 50, items: { anyOf: [{ type: 'string', maxLength: 300 }, { type: 'object', properties: { path: { type: 'string', maxLength: 300 }, line: { type: 'integer', minimum: 0 } }, required: ['path'] }] }, description: 'deliver: changed files; placeholder_add: {path, line} of each marker' },
-        key: s(120, 'effect_begin / effect_done: a stable key for the side effect'),
-        request: s(300, 'effect_begin: the request it fulfils'),
+        task: s(40, 'deliver (default: the one open task, else a new one)'),
+        title: s(200, 'deliver, for a new task'),
+        summary: s(600, 'deliver'),
+        files: { type: 'array', maxItems: 50, items: { anyOf: [{ type: 'string', maxLength: 300 }, { type: 'object', properties: { path: { type: 'string', maxLength: 300 }, line: { type: 'integer', minimum: 0 } }, required: ['path'] }] }, description: 'deliver: changed files; placeholder_add: each marker' },
+        key: s(120, 'effect_begin / effect_done: stable across retries'),
+        request: s(300, 'effect_begin'),
         kind: s(40, 'effect_begin: deploy, push, publish, send, payment, release or other'),
-        state: { type: 'string', enum: ['executed', 'failed'], description: 'effect_done: the outcome' },
-        detail: s(300, 'effect_done: what was done'),
-        all_remaining_wait_for_user: { type: 'boolean', description: 'keep_going: true when every remaining item waits for the user' },
-        waiting: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 80 }, description: 'keep_going: the items that wait' },
+        state: { type: 'string', enum: ['executed', 'failed'], description: 'effect_done' },
+        detail: s(300, 'effect_done'),
+        all_remaining_wait_for_user: { type: 'boolean', description: 'keep_going' },
+        waiting: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 80 }, description: 'keep_going' },
         next: s(400, 'keep_going: the next step; lesson: what to do next time'),
-        id: s(40, 'placeholder_add / placeholder_filled: the placeholder id, e.g. q3-1; ask (optional) / answer: the question id, e.g. q3; plan_add / plan_set: the step id, e.g. t1'),
-        question: s(40, 'placeholder_add: the question id it waits for, e.g. q3'),
-        fake: s(200, 'placeholder_add: the visibly fake value used meanwhile (e.g. a .test host)'),
-        subject: s(200, 'silence: the subject key the plugin named'),
-        reason: s(300, 'silence: why it was not stuck; decide: why'),
+        id: s(40, 'placeholder_add / placeholder_filled (e.g. q3-1), ask (optional) / answer (e.g. q3), plan_add / plan_set (e.g. t1)'),
+        question: s(40, 'placeholder_add: the question id it waits for'),
+        fake: s(200, 'placeholder_add: a visibly fake value (e.g. a .test host)'),
+        subject: s(200, 'silence: the key the plugin named'),
+        reason: s(300, 'silence, decide'),
         ...askInputSchema(),
-        text: s(500, 'ask: the question for the user, one line; plan_goal: the goal; plan_add: the step'),
-        after: { type: 'array', maxItems: 50, items: { type: 'string', maxLength: 40 }, description: 'plan_add: ids of the steps it waits for' },
-        owns: { type: 'array', maxItems: 50, items: { type: 'string', maxLength: 200 }, description: 'plan_add: globs of the files the step changes' },
-        step_status: { type: 'string', enum: ['todo', 'running', 'done'], description: 'plan_set: the step\'s new status' },
-        evidence: s(300, 'plan_set: the proof a done step carries (a command and its result, a commit)'),
-        decision: s(300, 'decide: the decision'),
-        alternatives: s(200, 'decide: the alternatives not taken'),
+        text: s(500, 'ask: one line; plan_goal; plan_add: the step'),
+        after: { type: 'array', maxItems: 50, items: { type: 'string', maxLength: 40 }, description: 'plan_add: step ids it waits for' },
+        owns: { type: 'array', maxItems: 50, items: { type: 'string', maxLength: 200 }, description: 'plan_add: globs of the files it changes' },
+        step_status: { type: 'string', enum: ['todo', 'running', 'done'], description: 'plan_set' },
+        evidence: s(300, 'plan_set: proof for done (a command and its result, a commit)'),
+        decision: s(300, 'decide'),
+        alternatives: s(200, 'decide: not taken'),
         ...(decideShare ? { share: { type: 'boolean', description: 'decide: true when the decision holds beyond this project; it is offered to your company brain, where an admin reviews it' } } : {}),
-        undo: s(200, 'decide / ask: how to undo it'),
+        undo: s(200, 'decide / ask'),
         grade: { type: 'string', enum: ['E0', 'E1', 'E2', 'E3'], description: 'lesson: E0 a guess, E1 seen once, E2 reproduced, E3 confirmed by a test or a fix' },
-        symptom: s(400, 'lesson: what was seen'),
-        cause: s(400, 'lesson: the root cause'),
-        context: s(120, 'lesson: where it happened, a few words'),
+        symptom: s(400, 'lesson'),
+        cause: s(400, 'lesson'),
+        context: s(120, 'lesson: a few words'),
+        feature: { type: 'string', enum: EQUIVALENT_FEATURES, description: 'user_equivalent' },
+        where: s(300, 'user_equivalent: the user\'s file or procedure (empty: forget it)'),
       },
       required: ['op'],
       additionalProperties: false,
@@ -542,6 +560,21 @@ export function applyOp(state: TaskState, input: unknown, ctx: OpCtx): OpResult 
     if (left.length) return refuse(`Not marked filled: AGENT_PLACEHOLDER(${id}) is still in ${left.join(', ')}.`)
     const p: Placeholder = { ...old, status: 'filled', filled_at: ctx.now }
     return done({ ...s, placeholders: s.placeholders.map((x) => (x.id === id ? p : x)) }, `Placeholder ${id} recorded as filled.`)
+  }
+  if (op === 'user_equivalent') {
+    const f = String(i.feature ?? '')
+    if (!EQUIVALENT_FEATURES.includes(f)) return refuse(`user_equivalent needs a feature: ${EQUIVALENT_FEATURES.join(', ')}.`)
+    const where = m(i.where, 300)
+    const rest = { ...(s.equivalents ?? {}) }
+    delete rest[f]
+    const eq = where ? { ...rest, [f]: { where, at: ctx.now } } : rest
+    const { equivalents: _old, ...base } = s
+    const next: TaskState = Object.keys(eq).length ? { ...base, equivalents: eq } : base
+    if (!where) return done(next, `Forgotten: the plugin's own ${f} applies again in this project.`, false)
+    const effect = f === 'plan' ? ' The planning gate steps aside here; keep the plan in their file.'
+      : f === 'checkpoint' ? ' The checkpoint suggestions and their hold step aside here; follow their procedure.'
+      : ' Use theirs instead of the matching task_state ops and methods.'
+    return done(next, `Recorded: the user's own ${f} (${where}) wins in this project where both cover the same thing.${effect}`, false)
   }
   const subject = m(i.subject, 200)
   if (!subject) return refuse('silence needs the subject key.')

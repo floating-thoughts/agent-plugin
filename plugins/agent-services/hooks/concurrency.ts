@@ -1,4 +1,5 @@
 import type { EngineInterface } from 'claude-code'
+import { overNext, overOut } from './override'
 import { dataDir } from './engine_env'
 import { methodsLevel } from './methods_level'
 import { planSteps, PLAN_FILE } from './plan_file'
@@ -17,26 +18,19 @@ export const CONCURRENCY_NOTE =
   'agent-services: this dispatch was stopped once by the concurrency plan check. Do this now: put the plan at the ' +
   'top of this Agent prompt (a 4-column table Task | Depends on | Owns | How it runs, or the line "single use: ' +
   '<reason>" for a one-part task) and send the call again; for a SendMessage, put it inside the message.\n' +
-  'Why: before every subagent dispatch (an Agent call, or a SendMessage that adds new work to a running subagent) ' +
-  'the check looks for a concurrency plan, so that independent work runs in parallel instead of one agent doing it ' +
-  'in sequence; none was found in this dispatch, your recent replies or agent-state.md. A plan in your reply text ' +
-  'alone may not be read (the reply is not always saved before the call runs), and a plan written only in thinking ' +
-  'is never read.\n' +
-  'The table: Task | Depends on | Owns (files or scope) | How it runs (now in parallel / worktree / after X / ' +
-  'merged by main). For example:\n' +
+  'Why: before a subagent dispatch (an Agent call, or a SendMessage that adds new work) the check looks for a ' +
+  'concurrency plan, so that independent work runs in parallel; none was found in this dispatch, your recent replies ' +
+  'or agent-state.md (step lines with (after: ...) and (owns: ...)). A plan in your reply text alone may not be read, ' +
+  'and one in thinking never is. Owns (files or scope); How it runs (now in parallel / worktree / after X / merged ' +
+  'by main). For example:\n' +
   '| Task | Depends on | Owns | How it runs |\n' +
   '| A fix failure hooks | none | plugin/hooks/failure* | now, main checkout |\n' +
   '| B dispatch check | none | plugin/hooks/dispatch* | now, worktree |\n' +
   '| C merge | A, B | shared hook manifest | after A and B, main session |\n' +
-  'One line works too: "Plan: Task ...; Depends on: ...; Owns: ...; How it runs: ...". The surest places are the ' +
-  'dispatch prompt itself and step lines with (after: ...) and (owns: ...) in agent-state.md; an earlier reply\'s ' +
-  'text may also count if it was saved. Dispatch the independent tasks as separate agents in one reply, with owned ' +
-  'files that do not overlap; give a shared file to one owner, or use a separate git worktree and merge.\n' +
-  'To skip the check for a one-part task, start the Agent description or prompt with "single use: <reason>", or put it ' +
-  'right after the leading task word ("implement single use: <reason>"); for a SendMessage, start the message with it. ' +
-  'The check denies a dispatch only once: an Agent call sent again with the same description and subagent type goes ' +
-  'through even if its prompt changed, and a SendMessage is stopped at most once per recipient, so sending it again ' +
-  'goes through. A SendMessage that replies to another session or to an agent that messaged you is not checked.'
+  'Or one line: "Plan: Task ...; Depends on: ...; Owns: ...; How it runs: ...". A one-part task skips the check with ' +
+  '"single use: <reason>" at the start of the Agent description or prompt, or right after its task word ("implement ' +
+  'single use: <reason>"). The check denies a dispatch only once: send it again and it goes through (an Agent call ' +
+  'with the same description and subagent type, a SendMessage to the same recipient).'
 
 const denied: string[] = []
 const spawned: string[] = []
@@ -328,6 +322,6 @@ export async function concurrencyCall($: EngineInterface, e: Obj, next: any, liv
 }
 
 export function installConcurrency(on: any): void {
-  on('tool.call', { tool: ['Agent', 'Task', 'SendMessage'] }, async ($: EngineInterface, e: Obj, next: any) => concurrencyCall($, e, next))
+  on('tool.call', { tool: ['Agent', 'Task', 'SendMessage'] }, async ($: EngineInterface, e: Obj, n: any) => { const o = overNext(n); return overOut(await concurrencyCall($, e, o.next), o, e, 'deny') })
     .catch(($: EngineInterface, e: Obj, next: any) => next(e))
 }

@@ -573,14 +573,11 @@ async function undoNow($: EngineInterface, args: readonly string[]): Promise<str
 export const UNDO_SPEC = {
   name: 'undo',
   isDeferred: true,
-  description: 'List the working-tree snapshots agent-services took in this git repository, or restore one. Use it ' +
-    'only when the user asked in this conversation to rewind, undo or restore files; never on your own initiative, ' +
-    'and no confirmation question is needed then. No id: the list, newest first. An id: a dry run that lists what ' +
-    'restoring it would change; nothing changes. apply true (only after the dry run of that id in this session): ' +
-    'restores it. The current state is saved as a snapshot first, files git tracks are never deleted, and files ' +
-    'changed after the next snapshot stop the restore unless skip_changed is true, which leaves them as they are. ' +
-    'Afterwards tell the user what was restored and the id of the snapshot that holds the state before. Only the main ' +
-    'conversation can use it. Answered on this machine: nothing is sent to the service.',
+  description: 'List or restore the working-tree snapshots agent-services took in this git repository, only when ' +
+    'the user asked in this conversation to rewind, undo or restore files (no confirmation question is needed then). ' +
+    'No id: the list. An id: a dry run of what restoring it would change. apply true after that dry run: restores it; ' +
+    'the current state is saved as a snapshot first and git-tracked files are never deleted. Then tell the user what ' +
+    'was restored and the id holding the state before. Local only.',
   inputSchema: {
     type: 'object',
     properties: {

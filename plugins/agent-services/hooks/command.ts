@@ -6,7 +6,8 @@ import type { Outbox } from './outbox'
 import { redact } from './redact'
 import { updateCommand } from './status'
 import { applyUpdate, AUTO_UPDATE_KEY, autoSwitchOn, probeProcess, takeUpdateNote, updatesLine } from './update'
-import { safeSet, signoutLog } from './store'
+import { engineStore, safeSet, signoutLog } from './store'
+import { overrideCommand, overrideStatusLine } from './override'
 import type { KV } from './store'
 import { gateNotice, LOCKED_LINE, NOTICE_TEXT, PAUSED_LINE, PLAN_NOTICE, SERVED_CHANNELS, SERVED_ROLES } from './svc'
 import type { Svc } from './svc'
@@ -51,7 +52,7 @@ export const HINT_HEAD = '[login [<email>] | logout | sharing [on_backfill | on_
   'page on|off | mail on|off] | methods [approve | auto on|off | revert] | routing [off | suggest | strict] | ' +
   'models [set models=<list> efforts=<list> top=<model>:<effort> | clear | use [<model>] [<effort>] | use off | table] | ' +
   'update [auto on|off] | info [data | ' +
-  'hooks | log [<day>]] | explain on|off | remove'
+  'hooks | log [<day>]] | explain on|off | override [on | off | allow on|off] | mcp check [<server>] | remove'
 export const HINT_ADMIN = ' | company [mail on|off] | members [add <email> | remove <email>]'
 export const HINT_TAIL = ' | inbox | audit]'
 export const ASK_CLAUDE = ' For status, setup, savings, background jobs, a self-check or a rewind of files, ask Claude.'
@@ -64,7 +65,7 @@ export const COMMAND_SPEC = {
 export const KNOWN_COMMANDS = ['login', 'logout', 'sharing', 'methods', 'routing', 'models', 'update', 'info', 'remove',
   'company', 'members', 'inbox', 'audit', 'explain', 'code', 'served']
 export const TOOL_WORDS = ['status', 'setup', 'check', 'jobs', 'auto']
-export const AUTH_FAIL_COMMANDS = ['status', 'login', 'code', 'logout', 'update', 'info', 'remove', 'check', 'audit', 'undo', 'explain']
+export const AUTH_FAIL_COMMANDS = ['status', 'login', 'code', 'logout', 'update', 'info', 'remove', 'check', 'audit', 'explain']
 export const MOVED: Readonly<Record<string, string>> = {
   status: 'There is no status command any more: ask Claude for the agent-services status and it reads it for you.',
   setup: 'There is no setup command any more: ask Claude to finish the agent-services setup; you answer in the ' +
@@ -74,12 +75,6 @@ export const MOVED: Readonly<Record<string, string>> = {
   jobs: 'There is no jobs command any more: ask Claude to list the background jobs.',
   undo: 'There is no undo command any more: ask Claude to rewind your files to a snapshot; it shows what would ' +
     'change first.',
-  autonomy: 'There is no autonomy setting any more: agent-services works fully automatically. Tell Claude how you want ' +
-    'it to work and that wins.',
-  offline: `Offline mode was removed. To stop everything agent-services sends, run ${COMMAND} logout.`,
-  estimate: 'The estimate command was removed. Your real savings are on the status line; ask Claude for the total.',
-  secrets: 'The secrets command was removed. Masked secrets stay in memory for this session only and are gone when it ends.',
-  trim: 'The trim command was removed, and row trimming after a compaction with it.',
 }
 export const METHODS_MOVED = `Only ${COMMAND} methods approve, methods revert and methods auto on|off are typed now. ` +
   'For anything else ask Claude: it can show ' +
@@ -104,18 +99,7 @@ export const SHARING_QUESTION =
 export const SHARING_OPTIONS = ['Upload, including the past 30 days', 'Upload from now on only', "Don't upload",
   'Show me what is sent']
 export const SHARING_HEADER = 'Savings'
-export const PAGE_QUESTION = 'Your company turned the savings record on. Show your savings on a private page in ' +
-  'your claude.ai account too (only you can see it)?'
-export const METHODS_QUESTION = 'agent-services serves working methods (planning, delegating to subagents, testing, ' +
-  'review, delivery, checkpoints). How should Claude use them?'
 export const METHODS_HEADER = 'Methods'
-export const ROUTING_QUESTION = 'How should agent-services route your subagents? "Suggest (the default, recommended)": ' +
-  'a subagent whose description does not start with a task type word runs unchanged and gets no routing savings. ' +
-  '"Strict": a subagent whose description does not start with a task type word is refused until it is relabelled, ' +
-  'so every subagent is routed, and the routing table, not the model and effort the agent names, sets them. "Not now": ' +
-  'nothing changes and you are asked again in 7 days at the earliest.'
-export const ROUTING_OPTIONS = ['Suggest (the default, recommended)', 'Strict', 'Not now']
-export const ROUTING_HEADER = 'Routing'
 export const NOT_ANSWERED = 'Not answered; it comes up again in 7 days at the earliest.'
 export type Question = 'savings'
 export const AUTO_HEADER = 'Automatic updates'
@@ -139,112 +123,82 @@ export const METHODS_LINE: Readonly<Record<string, string>> = {
   off: 'Working methods: off. Nothing of them reaches Claude and the planning gate does nothing. Ask Claude to turn ' +
     'them back on.',
 }
-export const SETUP_COMMANDS = [
-  'sharing not_now',
-  'sharing off',
-  'sharing preview',
-  'methods suggest',
-  'methods on',
-  'methods off',
-  'methods preview',
-  'methods diff',
-  'methods accept',
-  'methods keep',
-  'routing off',
-  'routing suggest',
-  'routing strict',
-  'models set',
-  'models clear',
-  'models use',
-  'models table',
-  'update',
-  'info data',
-  'info data full',
-  'info hooks',
-  'info hooks full',
-  'setup',
-  'status',
-  'check',
-  'jobs',
-  'jobs all',
-  'company view',
-  'update auto off',
-  'methods auto off',
-  'methods revert',
-  'auto status',
+export const SETUP_WORDS: readonly (readonly [string, 'read' | 'dialog' | 'change' | 'confirm', string])[] = [
+  ['sharing not_now', 'change', 'leaves the savings record off and asks again in 7 days at the earliest'],
+  ['sharing off', 'change', 'the user chose "Don\'t upload": off for good'],
+  ['sharing preview', 'read', 'shows what one upload sends'],
+  ['methods suggest', 'change', '(the default) gives Claude the served working methods as agent-services suggestions'],
+  ['methods on', 'confirm', 'makes them the user\'s own instructions through one marked import line in the user\'s ' +
+    'CLAUDE.md, and the planning gate then holds larger file edits until there is a plan; show "methods preview" first'],
+  ['methods off', 'change', 'turns them off'],
+  ['methods preview', 'read', 'shows the full text'],
+  ['methods diff', 'read', 'shows how changed methods differ from the approved ones; sum the change up for the user'],
+  ['methods approve', 'confirm', 'takes the changed text after "methods diff" (the user can also type ' +
+    '/agent-services methods approve)'],
+  ['methods keep', 'change', 'keeps the approved text and stops asking about this change'],
+  ['methods revert', 'change', 'goes back to the text approved before'],
+  ['methods auto off', 'change', 'turns automatic methods approval off'],
+  ['routing off', 'change', 'stops the subagent routing advice and the weekly usage line'],
+  ['routing suggest', 'change', '(the default) asks for advice on each subagent and never refuses one'],
+  ['routing strict', 'change', 'refuses a dispatch whose description does not start with a task type word; the ' +
+    'table sets each subagent\'s model and effort'],
+  ['models set', 'confirm', 'limits which models and efforts subagents may use: call it without models, efforts, ' +
+    'top_model and top_effort first; it answers how to ask the user and changes nothing'],
+  ['models clear', 'confirm', 'goes back to the default tiers'],
+  ['models use', 'confirm', 'sets the user\'s pick (pick_model, pick_effort) for this session\'s subagents; with ' +
+    'neither it clears the pick'],
+  ['models table', 'read', 'shows the routing table for this session'],
+  ['update', 'change', 'updates the plugin to the newest listed version'],
+  ['update auto off', 'change', 'turns automatic plugin updates off'],
+  ['info data', 'read', 'returns a short summary of the plugin\'s data note'],
+  ['info data full', 'read', 'returns the whole note (every request, what the service keeps and how long, the ' +
+    'local files, what can be turned off)'],
+  ['info hooks', 'read', 'lists the hooks the plugin registers'],
+  ['info hooks full', 'read', 'also says what each does'],
+  ['setup', 'dialog', 'opens the plugin\'s own dialog for the savings record question'],
+  ['status', 'read', 'is the full report (sign-in, plan, service, updates, savings record, methods, routing, usage)'],
+  ['check', 'read', 'runs the self-check of the local engines'],
+  ['jobs', 'read', 'lists the background jobs'],
+  ['jobs all', 'read', 'lists them all'],
+  ['company view', 'read', 'shows what the user\'s company admin sees about them'],
+  ['auto status', 'read', 'reads both automatic switches'],
+  ['override allow off', 'change', 'turns the option "agent override" off'],
+  ['override status', 'read', 'reads the override state'],
 ]
-export const CONFIRMED_WORDS = ['methods on', 'methods accept', 'models set', 'models clear', 'models use']
+export const SETUP_COMMANDS = SETUP_WORDS.map((w) => w[0])
+export const CONFIRMED_WORDS = SETUP_WORDS.filter((w) => w[1] === 'confirm').map((w) => w[0])
+export const SETUP_READ_WORDS = SETUP_WORDS.filter((w) => w[1] === 'read').map((w) => w[0])
 export const AUTO_ON_WORDS = ['update auto on', 'methods auto on']
-export const ROUTING_STATUS: Readonly<Record<RoutingLevel, string>> = {
-  off: 'Subagent routing: off. Subagents start as dispatched, nothing is asked of the service, and the weekly usage ' +
-    `line does not stop new subagents either. ${COMMAND} routing suggest turns it back on.`,
-  suggest: 'Subagent routing: suggest (the default). Each subagent dispatch asks the service for advice on its model ' +
-    `and effort; a model and effort the agent names itself are used (within the main model and your allowed set), and ` +
-    `a dispatch without a task type word still runs. ${COMMAND} routing strict refuses those and uses the table only, ` +
-    `${COMMAND} routing off turns routing off.`,
-  strict: 'Subagent routing: strict. Each subagent dispatch asks the service for advice, and the service\'s table sets ' +
-    'its model and effort (a model or effort the agent names is not used); the service refuses a dispatch whose ' +
-    `description does not start with a task type word. ${COMMAND} routing suggest or ${COMMAND} routing off changes it.`,
+export const ROUTING_TEXT: Readonly<Record<RoutingLevel, string>> = {
+  off: 'nothing is asked of the service, no model is changed, nothing is added to subagent prompts and new subagents ' +
+    `are not stopped at the weekly usage line. ${COMMAND} routing suggest turns it back on.`,
+  suggest: 'each subagent dispatch asks the service for advice on its model and effort; a model and effort the agent ' +
+    'names are used (within the main model and your allowed set), and a dispatch without a task type word still ' +
+    `runs. ${COMMAND} routing strict uses the table only and refuses those; ${COMMAND} routing off turns routing off.`,
+  strict: 'each subagent dispatch asks the service for advice, and the service\'s table sets its model and effort (a ' +
+    'model or effort the agent names is not used); the service refuses a dispatch whose description does not start ' +
+    `with a task type word. ${COMMAND} routing suggest goes back to advice only; ${COMMAND} routing off turns routing off.`,
 }
-export const ROUTING_SET: Readonly<Record<RoutingLevel, string>> = {
-  off: 'Subagent routing is off: agent-services sends no routing request, changes no model, adds nothing to ' +
-    'subagent prompts and no longer stops new subagents at the weekly usage line. ' +
-    `${COMMAND} routing suggest turns it back on.`,
-  suggest: 'Subagent routing is set to suggest (the default): each subagent dispatch asks the service for advice on ' +
-    `its model and effort; a model and effort the agent names are used, and a dispatch without a task type word runs ` +
-    `as written. ${COMMAND} routing strict uses the table only and refuses those; ${COMMAND} routing off turns routing off.`,
-  strict: 'Subagent routing is set to strict: each subagent dispatch asks the service for advice, and the service\'s table ' +
-    'sets its model and effort (a model or effort the agent names is not used); the service refuses a dispatch whose ' +
-    `description does not start with a task type word. ${COMMAND} routing suggest goes back to advice only; ` +
-    `${COMMAND} routing off turns routing off.`,
-}
-export const SETUP_ALIASES = ['savings preview', 'savings not_now', 'dashboard not_now',
-  'trust on', 'trust not_now', 'trust off', 'trust preview', 'trust diff', 'trust accept', 'trust keep', 'data', 'hooks',
-  'routing on']
+const levelName = (l: RoutingLevel): string => l + (l === 'suggest' ? ' (the default)' : '')
+const LEVELS: RoutingLevel[] = ['off', 'suggest', 'strict']
+export const ROUTING_STATUS = Object.fromEntries(LEVELS.map((l) => [l, `Subagent routing: ${levelName(l)}. ` +
+  ROUTING_TEXT[l].charAt(0).toUpperCase() + ROUTING_TEXT[l].slice(1)])) as Readonly<Record<RoutingLevel, string>>
+export const ROUTING_SET = Object.fromEntries(LEVELS.map((l) => [l, 'Subagent routing is ' +
+  `${l === 'off' ? 'off' : `set to ${levelName(l)}`}: ${ROUTING_TEXT[l]}`])) as Readonly<Record<RoutingLevel, string>>
 export const UPLOAD_ON_WORDS = ['sharing on_backfill', 'sharing on_from_now', 'sharing on', 'savings on', 'dashboard allow']
+const quoted = (ws: readonly string[]): string => ws.map((w) => `"${w}"`).join(', ')
 export const SETUP_SPEC = {
   name: 'setup',
   description:
-    "Apply the user's answer to an agent-services setup question, or read what the plugin does. The savings " +
-    "record is a private Artifact page on the user's own claude.ai account (only they see it unless they share it), " +
-    'a weekly savings email, and one small daily usage summary (token counts and costs per model, counts per task ' +
-    'type and hashed project, savings; no prompt text, file contents or paths). This tool cannot turn the upload ' +
-    'on: the user turns uploads on themselves, in the plugin\'s dialog ("setup") or with /agent-services sharing ' +
-    'on_backfill|on_from_now. "sharing off" (the user chose "Don\'t upload": off for good) and "sharing not_now" ' +
-    '(leaves it off and asks again in 7 days at the earliest) apply the user\'s answer; "sharing preview" shows what ' +
-    'one upload sends and changes nothing. "methods suggest" (the default) gives Claude the served working ' +
-    'methods (planning, delegating to subagents, testing, review, delivery, checkpoints) as agent-services ' +
-    'suggestions; "methods on" makes them the user\'s own instructions through one marked section in the user\'s ' +
-    'CLAUDE.md and lets the planning gate hold larger file edits until there is a plan (read "methods preview" with ' +
-    'the user first); "methods off" turns them off. "methods diff" shows how changed methods differ from the approved ' +
-    'ones; "methods accept" takes the new text, "methods keep" keeps the approved one. Before "methods on" or ' +
-    '"methods accept", show the user the text ("methods preview") or the change ("methods diff"), ask them with your ' +
-    'question tool (AskUserQuestion in Claude Code) whether to apply it, and call with user_confirmed true only when ' +
-    'they answered yes in that question; without it nothing changes. "routing off" stops the subagent routing ' +
-    'advice and the weekly usage line (no request, no refusal, no model change, nothing added to subagent prompts); ' +
-    '"routing suggest" (the default) asks for advice on each subagent and never refuses one for a missing task type ' +
-    'word; "routing strict" lets the service refuse a dispatch whose description does not start with a task type ' +
-    'word; at strict the table sets each subagent\'s model and effort. "models set" limits which models and efforts ' +
-    'subagents may use: call it without models, efforts, top_model and top_effort first; it answers how to ask the ' +
-    'user and changes nothing. "models clear" (with user_confirmed true) goes back to the default tiers. "models use" (also with ' +
-    'user_confirmed true, only after the user said yes in your question tool) sets the user\'s pick for this session\'s ' +
-    'subagents from pick_model and/or pick_effort, for this session only; with neither it clears the pick. "models ' +
-    'table" only reads: the routing table as it holds for this session. "update" updates the plugin to ' +
-    'the newest listed version. "info data" returns a short summary of the plugin\'s data note and its section names, "info data full" ' +
-    'the whole note (every request it sends and when, what the service keeps and for how long, what a company admin ' +
-    'sees, the local files, and what can be turned off); "info hooks" lists the hooks the plugin registers, "info ' +
-    'hooks full" also what each does. "setup" opens the plugin\'s own dialog for ' +
-    'the one setup question, the savings record (methods and routing start at suggest); "status" is the full report (sign-in, ' +
-    'plan, service, updates, savings record, methods mode, routing, usage); "check" runs the self-check of the local ' +
-    'engines; "jobs" and "jobs all" list the background jobs; "company view" shows what the user\'s company admin sees ' +
-    'about them. When the served methods changed, read "methods diff", sum the change up for the user in a few ' +
-    'sentences, and tell them /agent-services methods approve takes it. "update auto off" and "methods auto off" turn ' +
-    'the automatic plugin update and the automatic methods approval off, "methods revert" goes back to the methods ' +
-    'text approved before, and "auto status" reads both switches; this tool cannot turn either on: only the user does, ' +
-    'by typing /agent-services update auto on or /agent-services methods auto on, or in the plugin\'s own dialog after an update or a methods approval. ' +
-    'Only call it with an answer the user gave, ' +
-    'except "setup", which opens the user\'s own dialog, and "info data", "info data full", "info hooks", "info hooks full", "sharing preview", "methods preview", "methods diff", "models table", ' +
-    '"status", "check", "jobs", "jobs all", "company view" and "auto status", which only read.',
+    "Apply the user's answer to an agent-services setting, or read plugin state. A change word applies only an " +
+    `answer the user gave in this conversation; ${quoted(CONFIRMED_WORDS)} also need it shown to the user and their ` +
+    'yes in your question tool (AskUserQuestion in Claude Code): call with user_confirmed true only when they ' +
+    'answered yes in that question; without it nothing changes. This tool cannot turn on uploads, automatic updates, ' +
+    'automatic methods approval or the agent override: the user turns uploads on themselves, in the plugin\'s dialog ' +
+    '("setup") or with /agent-services sharing on_backfill|on_from_now, and the others by typing /agent-services ' +
+    'update auto on, methods auto on or override allow on. ' +
+    SETUP_WORDS.map(([w, , g]) => `"${w}" ${g}.`).join(' ') +
+    ` Only call a change word with an answer the user gave; the others, except "setup", only read: ${quoted(SETUP_READ_WORDS)}.`,
   inputSchema: {
     type: 'object',
     properties: {
@@ -320,39 +274,6 @@ export const ERROR_TEXT: Record<string, string> = {
 
 export const USAGE = `Usage: ${COMMAND} ${HINT_HEAD}${HINT_TAIL}` + ASK_CLAUDE
 export const USAGE_ADMIN = `Usage: ${COMMAND} ${HINT_HEAD}${HINT_ADMIN}${HINT_TAIL}` + ASK_CLAUDE
-
-export const RENAMED: readonly (readonly [string, string])[] = [
-  ['data', 'info data'],
-  ['hooks', 'info hooks'],
-  ['outbox *', 'info log *'],
-  ['trust', 'methods'],
-  ['trust status', 'methods'],
-  ['trust not_now', 'methods suggest'],
-  ['trust *', 'methods *'],
-  ['savings preview', 'sharing preview'],
-  ['savings off', 'sharing off'],
-  ['savings not_now', 'sharing not_now'],
-  ['savings mail *', 'sharing mail *'],
-  ['dashboard allow', 'sharing page on'],
-  ['dashboard not_now', 'sharing page off'],
-  ['routing on', 'routing suggest'],
-]
-
-export function renameOf(words: string[]): { words: string[]; line: string } | null {
-  const low = words.map((w) => w.toLowerCase())
-  for (const [from, to] of RENAMED) {
-    const f = from.split(' ')
-    const star = f[f.length - 1] === '*'
-    const head = star ? f.slice(0, -1) : f
-    if (low.length < head.length || (!star && low.length !== head.length)) continue
-    if (!head.every((w, i) => low[i] === w)) continue
-    const rest = words.slice(head.length)
-    const next = [...to.split(' ').filter((w) => w !== '*'), ...(to.endsWith('*') ? rest : [])]
-    const shown = (ws: string[]) => [COMMAND, ...ws].join(' ')
-    return { words: next, line: `${shown(words)} was renamed to ${shown(next)}.` }
-  }
-  return null
-}
 
 
 export type Ask = (question: string, options: { options: string[]; header?: string }) => Promise<string>
@@ -551,10 +472,8 @@ export class Command {
     let text: string
     try {
       const words = String(args ?? '').trim().split(/\s+/).filter(Boolean)
-      const renamed = renameOf(words)
       this.confirmed = byTool && confirmed
-      text = await this.dispatch(renamed ? renamed.words : words, byTool)
-      if (renamed) text += `\n${renamed.line}`
+      text = await this.dispatch(words, byTool)
     } catch {
       text = 'the command failed; try again, or ask Claude for the agent-services status.'
     }
@@ -698,6 +617,8 @@ export class Command {
       const contact = supportContact()
       if (contact) lines.push(`Support (for subscribers): write to ${contact}.`)
     }
+    const ov = await this.safe(() => overrideStatusLine(this.d.store), null)
+    if (ov) lines.push(ov)
     return lines.join('\n')
   }
 
@@ -1048,7 +969,8 @@ export class Command {
   }
 
   private async methods(rest: string[], byTool = false): Promise<string> {
-    const sub = (rest[0] ?? '').toLowerCase()
+    const typed = (rest[0] ?? '').toLowerCase()
+    const sub = byTool && typed === 'approve' ? 'accept' : typed
     const f = this.d.trustFile
     if (sub === 'auto' && rest.length === 2 && ['on', 'off'].includes(rest[1]!.toLowerCase())) {
       return this.methodsAuto(rest[1]!.toLowerCase() === 'on', byTool)
@@ -1066,7 +988,6 @@ export class Command {
         'your CLAUDE.md loads it from the next session on. The text reverted from is not taken automatically again.'
     }
     if (sub === 'approve') {
-      if (byTool) return this.usage
       if (await this.safe(() => pendingUnseen(true), false)) {
         return 'Ask Claude what changed in the working methods first (it reads the change and sums it up), then run ' +
           `${COMMAND} methods approve.`
@@ -1077,7 +998,7 @@ export class Command {
         (offer ? `\n${offer}` : '')
     }
     if (byTool && (sub === 'on' || sub === 'accept') && !this.confirmed) {
-      return `Nothing was changed: "methods ${sub}" needs the user's yes. Show the user ` +
+      return `Nothing was changed: "methods ${typed}" needs the user's yes. Show the user ` +
         `${sub === 'on' ? 'the text ("methods preview")' : 'the change ("methods diff")'}, ask them with your question ` +
         `tool (AskUserQuestion in Claude Code) whether to ${sub === 'on' ? 'make the working methods their own ' +
         'instructions' : 'take the changed text'}, and call again with user_confirmed true only if they said yes.` +
@@ -1134,7 +1055,7 @@ export class Command {
       const byModel = byTool && this.confirmed
       if (sub === 'accept' && (await this.safe(() => pendingUnseen(byModel), false))) {
         return 'The changed text was not shown in this session, or it changed since: call the setup tool with "methods ' +
-          'diff" first, show the user the change, then call "methods accept" with user_confirmed true.'
+          'diff" first, show the user the change, then call "methods approve" with user_confirmed true.'
       }
       const done = await settlePending(sub === 'accept', byModel)
       if (!done) return 'There is no changed text to review; nothing was changed.'
@@ -1862,22 +1783,25 @@ export function serveCommand(
         `turns it on in the plugin's dialog ("setup", which asks the user) or with ${COMMAND} sharing on_backfill|` +
         'on_from_now; nothing was changed.' }
     }
+    if (c.trim().toLowerCase() === 'override allow on') {
+      return { result: `Only the user can turn the agent override option on: they type ${COMMAND} override allow on. ` +
+        'Nothing was changed.' }
+    }
     if (AUTO_ON_WORDS.includes(c.trim().toLowerCase())) {
       return { result: `Only the user can turn this on: they type ${COMMAND} update auto on (or methods auto on). ` +
         'Nothing was changed.' }
     }
-    if (!SETUP_COMMANDS.includes(c) && !SETUP_ALIASES.includes(c)) {
+    if (!SETUP_COMMANDS.includes(c)) {
       return { result: `Unknown setup command; use one of: ${SETUP_COMMANDS.join(', ')}.` }
     }
-    if (!['sharing preview', 'methods preview', 'methods diff', 'info data', 'info data full', 'info hooks', 'info hooks full', 'savings preview',
-      'trust preview', 'trust diff', 'data', 'hooks', 'models table', 'status', 'check', 'jobs', 'jobs all',
-      'company view', 'auto status'].includes(c) && setupArgs(c, e) !== 'models set' &&
+    if (!SETUP_READ_WORDS.includes(c) && setupArgs(c, e) !== 'models set' &&
       (e?.agentId || !canAsk())) {
-      const w = renameOf(c.split(' '))?.words ?? c.split(' ')
-      const typed = KNOWN_COMMANDS.includes(w[0]!) && w[0] !== 'methods' ? ` The user can type ${COMMAND} ${c} themselves.` : ''
+      const w0 = c.split(' ')[0]!
+      const typed = KNOWN_COMMANDS.includes(w0) && w0 !== 'methods' ? ` The user can type ${COMMAND} ${c} themselves.` : ''
       return { result: `"${c}" ${c === 'setup' ? 'opens a dialog for the user' : 'applies the user\'s own answer'}, so it ` +
         `runs only in the main conversation of a session the user is at; nothing was changed.${typed}` }
     }
+    if (c.startsWith('override ')) return { result: await overrideCommand($, engineStore($), c.split(' ').slice(1), true) }
     const cmd = await servedCommand($)
     const text = await cmd.run(setupArgs(c, e), true, e?.user_confirmed === true && CONFIRMED_WORDS.includes(c))
     void cmd.settle().then(bandSetup, () => undefined)
@@ -1891,6 +1815,7 @@ export function serveCommand(
   }))
   on('command.run', { command: COMMAND_NAME }, async ($: EngineInterface, e: { args?: string }) => {
     const args = String(e?.args ?? '')
+    if (/^override(?:\s|$)/i.test(args.trim())) return { text: await overrideCommand($, engineStore($), args.trim().split(/\s+/).slice(1)) }
     const cmd = await servedCommand($)
     const text = await cmd.run(args)
     void cmd.settle().then(bandSetup, () => undefined)

@@ -10,12 +10,10 @@ import { nudgeAnswered } from './checkpoint_nudge'
 
 export const CHECKPOINT_TOOL = 'mcp__agent-services__checkpoint'
 export const CHECKPOINT_DESCRIPTION =
-  'Mark a checkpoint (agent-services): once your current reply ends, the conversation is compacted into a summary ' +
-  'that keeps what you list, and your next step, if you give one, comes back to you as a message so the work goes ' +
-  'on from the summary. Use it after a finished, verified piece of work, ' +
-  'or before starting an unrelated new task. In `keep`, list what the summary must preserve: decisions and ' +
-  'reasons, file paths, commands, open problems, what the user asked to remember. Leave `next` out when the work is ' +
-  'done or waits for the user. Call it at most once per turn, then finish the reply.'
+  'Mark a checkpoint (agent-services): after this reply the conversation is compacted into a summary that keeps ' +
+  '`keep` (decisions and reasons, file paths, commands, open problems, what the user asked to remember), and `next` ' +
+  'comes back as a message. Use it after a finished, verified piece of work or before an unrelated task. Leave ' +
+  '`next` out when the work is done or waits for the user. At most once per turn, then end the reply.'
 
 type Mark = { milestone: string; keep: string; next: string }
 type Obj = Record<string, unknown>
