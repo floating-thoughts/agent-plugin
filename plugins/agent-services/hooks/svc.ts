@@ -73,7 +73,7 @@ export const DEFAULT_CONFIG = {
   e2e_keys: ['MbNUgR1sQVd5oZlN77nOJraHgVSlMol9QeYfgB6fGnY='],
 } as const
 
-export type Kind = 'router' | 'checkpoint' | 'served' | 'run_limits' | 'daily' | 'auth' | 'health'
+export type Kind = 'router' | 'checkpoint' | 'served' | 'run_limits' | 'daily' | 'auth' | 'health' | 'goal_push'
 export type Hook = 'tool' | 'spawn' | 'prompt' | 'background'
 
 export const TIMEOUTS_MS: Record<Kind, number> = {
@@ -84,6 +84,7 @@ export const TIMEOUTS_MS: Record<Kind, number> = {
   daily: 30000,
   auth: 10000,
   health: 5000,
+  goal_push: 2500,
 }
 export const FALLBACKS: Record<Kind, string | null> = {
   router: 'pass_through',
@@ -93,6 +94,7 @@ export const FALLBACKS: Record<Kind, string | null> = {
   daily: 'retry_next_day',
   auth: null,
   health: null,
+  goal_push: null,
 }
 export const HOOK_BUDGET_MS: Record<Hook, number> = { tool: 8000, spawn: 1000, prompt: 0, background: 25000 }
 
@@ -631,10 +633,11 @@ export class Svc {
   }
 
   private log(service: string, method: string, wire: string, body: string | null, outer?: string, bytes?: number): RequestLine | null {
-    return this.d.outbox?.request({ service, method, route: wire.split('?', 1)[0], body, outerPath: outer, outerBytes: bytes }) ?? null
+    return this.d.outbox?.request({ service, method, route: wire.split('?', 1)[0], body: service === 'goal_push' ? null : body,
+      outerPath: outer, outerBytes: bytes }) ?? null
   }
   private logged(line: RequestLine | null, status: number | null, text: string | null, error: string | null): void {
-    if (line && this.d.outbox) this.d.outbox.answer(line, status, text, error)
+    if (line && this.d.outbox) this.d.outbox.answer(line, status, line.service === 'goal_push' ? null : text, error)
   }
 
   private async attempt(method: string, wire: string, body: string | null, service: string, deadline: Deadline, o: XOpts): Promise<Res> {
@@ -1153,7 +1156,8 @@ export class Svc {
   preview(method: string, path: string, body?: unknown): string | null {
     const prep = this.prepare(method, path, body)
     if (typeof prep === 'string') return null
-    this.d.outbox?.preview(prep.route['x-inventory'].service, prep.route.method, prep.wire.split('?', 1)[0], prep.data)
+    const service = prep.route['x-inventory'].service
+    this.d.outbox?.preview(service, prep.route.method, prep.wire.split('?', 1)[0], service === 'goal_push' ? null : prep.data)
     return prep.data
   }
 
@@ -1200,12 +1204,14 @@ export class Svc {
       }
       const res = await this.exchange(route.method, wire, data, service, d, {
         signed,
-        retry: key !== 'POST /org/members' && key !== 'POST /org/members/remove',
+        retry: key !== 'POST /org/members' && key !== 'POST /org/members/remove' && service !== 'goal_push',
         served: servedProps(route),
         secret: route['x-response-secret'] ?? null,
       })
       if (!res.ok) {
-        if (res.status === 403 && (res.error === 'not_in_plan' || res.error === 'no_license')) this.refused.set(key, res.error)
+        if (res.status === 403 && (res.error === 'not_in_plan' || res.error === 'no_license' || res.error === 'owner_only')) {
+          this.refused.set(key, res.error)
+        }
         return { ...strip(res), fallback: fb }
       }
       return strip(res)

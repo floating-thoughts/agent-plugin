@@ -13,7 +13,7 @@ import { unlockGate, unlockPrompt } from './test_unlock'
 import { globsOverlap, ownershipCheck } from './ownership'
 import { toolInput } from './tools'
 import { servedText } from './workflow_table'
-import { captureTurnEnd, releaseHold } from './task_wire'
+import { captureTurnEnd, mainTurnFinished, releaseHold } from './task_wire'
 import { stallTurnEnd } from './stall'
 import { oneLine } from './placeholders'
 import { jitDeliveryTaken } from './just_in_time'
@@ -382,6 +382,7 @@ export async function flowTimed<T>($: EngineInterface, e: Obj, run: () => Promis
 
 export async function flowTurnEnd($: EngineInterface, e: Obj, rt?: Ready): Promise<void> {
   try {
+    mainTurnFinished(e)
     if (!e.agentId && (await signedIn(rt))) await turnEnd($, e)
   } catch {}
 }

@@ -19,6 +19,7 @@ import { needsYouTick, REACH_ALWAYS, reachNotify } from './reach'
 import { handoverNote, resumeToolDone, resumeTurnEnd } from './resume'
 import { deliveryCheck, readEvidence, sessionVerdict } from './evidence'
 import { reportFromTool } from './failure_report'
+import { goalPushTool } from './goal_push'
 
 type Obj = Record<string, any>
 type AutoTaskLike = { id: string; tool: string; command: string; output: string; startedAt: number; description?: string; agentId?: string | null; user?: boolean }
@@ -26,13 +27,27 @@ type Seen = { startedAt: number; lastToolAt: number | null }
 
 let calls: Record<string, StallCall> = {}
 let seen: Record<string, Seen> = {}
-let mainTurn: { id: string; at: number } | null = null
+let mainTurn: { id: string; at: number; activityAt: number } | null = null
 let lastTurnEndAt: number | null = null
 let personAt: number | null = null
 let stallLedger: StallLedger = {}
 let kgLedger: KeepGoingLedger | null = null
 let noteGiven = false
 let queued: Record<string, string[]> = {}
+
+export function mainTurnRunning(): boolean {
+  return mainTurn !== null && Date.now() - mainTurn.activityAt < 30 * 60 * 1000
+}
+
+export function mainTurnActivity(e: Obj): void {
+  if (mainTurn && !e.agentId && (typeof e.turnId !== 'string' || e.turnId === mainTurn.id)) {
+    mainTurn.activityAt = Date.now()
+  }
+}
+
+export function mainTurnFinished(e: Obj): void {
+  if (!e.agentId && (typeof e.turnId !== 'string' || e.turnId === mainTurn?.id)) mainTurn = null
+}
 
 function maskText(text: string): string {
   try {
@@ -160,6 +175,8 @@ export async function taskStateTool($: EngineInterface, e: Obj): Promise<{ resul
   try {
     if (!(await rulesLive())) return { result: `${NOTE_PREFIX}: the task state is off until the agent-services rule tables have arrived (signed in); carry on without it.` }
     const input = inputOf(e)
+    const push = await goalPushTool($, input, e?.agentId, maskText)
+    if (push !== null) return { result: push }
     const subagent = typeof e?.agentId === 'string' && e.agentId !== ''
     if (input.op === 'report') return { result: await reportSaved($, input, subagent ? String(e.agentId) : '') }
     if (subagent || !isWriteOp(input.op)) {
@@ -385,6 +402,7 @@ let workAfterHold = new WeakMap<Obj, () => void>()
 
 export function callStart(e: Obj): void {
   try {
+    mainTurnActivity(e)
     const now = Date.now()
     const agent = typeof e?.agentId === 'string' && e.agentId ? e.agentId : null
     const worked = !agent && receiptWork()
@@ -405,6 +423,7 @@ export function permissionChecked(e: Obj, verdict: Obj): void {
 
 export function callEnd(e: Obj, ran: Obj): Obj {
   try {
+    mainTurnActivity(e)
     if (ran && ran.deny === undefined && ran.isError !== true) workAfterHold.get(e)?.()
     resumeToolDone(e, ran)
     const id = e?.tool_use_id
@@ -421,7 +440,10 @@ export function callEnd(e: Obj, ran: Obj): Obj {
 }
 
 export function turnStarted(e: Obj): void {
-  if (!e?.agentId && typeof e?.turnId === 'string') mainTurn = { id: e.turnId, at: Date.now() }
+  if (!e?.agentId && typeof e?.turnId === 'string') {
+    const at = Date.now()
+    mainTurn = { id: e.turnId, at, activityAt: at }
+  }
 }
 
 export function taskNoteAgain(): void {
