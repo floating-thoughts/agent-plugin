@@ -313,7 +313,7 @@ class Session {
 
 export interface Guard {
   open(role: string): Promise<{ session_token: string; rule: unknown }>
-  fetch(token: string, phase: string): Promise<{ version?: unknown; catalog?: unknown; items?: { id: unknown; text: unknown }[] }>
+  fetch(token: string, phase: string, event?: string, fresh?: boolean): Promise<{ version?: unknown; catalog?: unknown; items?: { id: unknown; text: unknown }[] }>
   close(token: string): unknown
   fetchToolbox?(token: string, key: string, topic?: string): Promise<Record<string, unknown>>
   fetchToolboxFiles?(token: string, key: string, version: string): Promise<ServedFile[]>
@@ -930,7 +930,7 @@ export class Core {
     return this.ask('toolbox', { key: 'index' }, { session, harness: 'claude-code' })
   }
 
-  async ask(tool: string, args: unknown, o: { session: unknown; harness?: unknown; cwd?: unknown }): Promise<Record<string, unknown>> {
+  async ask(tool: string, args: unknown, o: { session: unknown; harness?: unknown; cwd?: unknown; freshServed?: boolean }): Promise<Record<string, unknown>> {
     checkArgs(tool, args)
     const session = o.session
     const harness = o.harness ?? 'other'
@@ -947,7 +947,7 @@ export class Core {
       if (!st.open) return { fallback: 'inactive', reason: st.reason }
     }
     try {
-      return await this.answerTool(tool, args as Ev, session, harness as string, cwd as string | null, left)
+      return await this.answerTool(tool, args as Ev, session, harness as string, cwd as string | null, left, o.freshServed === true)
     } catch {
       return openAnswer(tool, args)
     }
@@ -977,7 +977,7 @@ export class Core {
   }
 
   private async answerTool(tool: string, args: Ev, session: string, harness: string, cwd: string | null,
-    left: () => number): Promise<Record<string, unknown>> {
+    left: () => number, freshServed: boolean): Promise<Record<string, unknown>> {
     if (tool === 'router_advice') {
       const r = await this.records.route(session, args.subagent_type, args.description, args.model ?? null, args.effort ?? null,
         cwd, harness, left(), { main_model: this.sessionsMap.get(session)?.mainModel ?? null, user_asked_review: userAskedReview(),
@@ -1006,7 +1006,7 @@ export class Core {
       }
       if (this.guard) {
         const g = await this.guardSession(session, role)
-        const b = await this.guard.fetch(g.session_token, phase, has(args, 'event') ? args.event as string : undefined)
+        const b = await this.guard.fetch(g.session_token, phase, has(args, 'event') ? args.event as string : undefined, freshServed)
         return { role, phase, version: b.version ?? null, catalog: has(b as Ev, 'catalog') ? b.catalog : '', items: items(b), rule: g.rule, fallback: null }
       }
       const res = await this.transport.fetchServed(this.records.sessionRef(session), role, phase, { kind: 'served', deadlineMs: left() },

@@ -205,6 +205,7 @@ export type Deps = {
   random?: Random
   outbox?: Outbox | null
   claudeHash?: () => Promise<string | null>
+  onSignedOut?: () => void
   config?: ClientConfig
   shellVersion?: string
   harness?: string
@@ -255,6 +256,7 @@ export class Svc {
   private d: Required<Omit<Deps, 'outbox' | 'config' | 'durable'>> & { outbox: Outbox | null; file: DeviceFile | null }
   private cfg: ReturnType<typeof parseConfig>
   private gs: GateState = { open: false, reason: 'unknown', min_shell: null }
+  private signoutNotified = false
   private envelopeUntil: number | null = null
   private holder: string
   private helloP: Promise<Result> | null = null
@@ -263,6 +265,7 @@ export class Svc {
   private notes: { ts: number; code: string; text: string }[] = []
   private lastNotice = new Map<string, number>()
   private authCache: { at: number; value: AuthState; unsure?: boolean } | null = null
+  private signInGeneration = 0
   private pauseCode = 'org_paused'
   private ready: Promise<void> | null = null
   private claude: string | null = null
@@ -283,6 +286,7 @@ export class Svc {
       random: deps.random ?? defaultRandom,
       outbox: deps.outbox ?? null,
       claudeHash: deps.claudeHash ?? (async () => ''),
+      onSignedOut: deps.onSignedOut ?? (() => undefined),
       shellVersion: deps.shellVersion ?? 'dev',
       harness: deps.harness ?? 'claude-code',
       file: deps.durable ? deviceFileOf(deps.durable) : null,
@@ -319,6 +323,7 @@ export class Svc {
   }
 
   private async signoutRecord(cause: string, hook: string, o: { code?: string | null; route?: string } = {}): Promise<void> {
+    this.signInGeneration++
     const code = o.code ? (/^[a-z0-9_]{1,40}$/.test(o.code) ? o.code : 'other') : null
     await appendSignout(this.kv, {
       at: new Date(this.d.now()).toISOString(),
@@ -387,8 +392,16 @@ export class Svc {
     return Boolean((await this.settings()).services[name])
   }
 
-  private setGate(reason: string | null, minShell: string | null = null): void {
+  private setGate(reason: string | null, minShell: string | null = null, signedOut = false): void {
     this.gs = { open: reason === null, reason, min_shell: minShell }
+    if (reason !== 'login') this.signoutNotified = false
+    else if (signedOut && !this.signoutNotified) {
+      this.signoutNotified = true
+      try {
+        void Promise.resolve(this.d.onSignedOut()).catch(() => undefined)
+      } catch {
+      }
+    }
   }
   gateState(): GateState {
     return { ...this.gs }
@@ -488,11 +501,16 @@ export class Svc {
       }
     }
     this.authCache = { at: now, value, unsure: value === 'login' && unsure }
+    if (expired) this.setGate('login', null, true)
     return value
   }
 
   authUnsure(): boolean {
     return this.authCache?.unsure === true
+  }
+
+  authGeneration(): number {
+    return this.signInGeneration
   }
 
   async authLine(fresh = false): Promise<string | null> {
@@ -949,7 +967,7 @@ export class Svc {
     this.planRoutes = null
     this.refused.clear()
     this.notice(code)
-    this.setGate('login')
+    this.setGate('login', null, true)
   }
 
   private async ensureFresh(deadline: Deadline, rotate: boolean): Promise<string | null> {
@@ -963,7 +981,7 @@ export class Svc {
         for (const k of CREDENTIAL_KEYS) await safeDelete(this.kv, k)
       }
       this.authCache = null
-      this.setGate('login')
+      this.setGate('login', null, true)
       this.notice('login_expired')
       return 'login_expired'
     }
@@ -1358,6 +1376,7 @@ export class Svc {
       JSON.stringify(body.business_18 ? { ...body, business_18: true } : body), 'auth', d, { signed: false, retry: false })
     if (res.ok && isObj(res.body)) {
       const b = res.body
+      this.signInGeneration++
       if (!(await safeSet(this.kv, KEYS.token, token))) return R(false, { error: 'store_unavailable' })
       await safeSet(this.kv, KEYS.endpoint, this.cfg.binding)
       for (const k of await tokenNextKeys(this.kv)) await safeDelete(this.kv, k)
@@ -1396,7 +1415,7 @@ export class Svc {
     this.authCache = null
     this.planRoutes = null
     this.refused.clear()
-    this.setGate('login')
+    this.setGate('login', null, res.ok || dropped)
     if (!dropped) return R(false, { error: 'store_unavailable' })
     return res
   }

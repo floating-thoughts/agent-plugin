@@ -10,6 +10,7 @@ import { ToolboxPush } from './toolbox'
 import { runLimitsAgain } from './run_limits'
 import { watchAgain } from './watch'
 import { ADVICE_LABEL } from './delegate'
+import { SOURCE_NOTE } from './guard'
 import { failureHintIndex } from './failure_hint'
 import { equivalentOf, parseTaskState } from './task_state'
 export { methodsStart } from './methods'
@@ -539,6 +540,18 @@ type PushRuntime = {
 
 const pushes = new WeakMap<object, LessonPush>()
 const toolboxes = new WeakMap<object, ToolboxPush>()
+const sourceNoted = new WeakMap<object, boolean>()
+
+export function sourceStart(r: PushRuntime): void {
+  if (r) sourceNoted.set(r, false)
+}
+
+export async function sourceNotes(rt: Promise<PushRuntime>, agent: unknown): Promise<string[]> {
+  const r = agent ? null : await rt
+  if (!r || sourceNoted.get(r) !== false) return []
+  sourceNoted.set(r, true)
+  return [SOURCE_NOTE]
+}
 
 function toolboxPush(r: NonNullable<PushRuntime>): ToolboxPush | null {
   if (typeof r.core.toolboxIndex !== 'function') return null
@@ -608,6 +621,7 @@ export function pushAgain(r: PushRuntime, agent: unknown, kind?: string): void {
   try {
     if (r && !agent) {
       if (kind !== 'compaction') roundCleared(r)
+      if (sourceNoted.has(r)) sourceStart(r)
       lessonPush(r).again(); toolboxPush(r)?.again(); runLimitsAgain(); watchAgain()
     }
   } catch {
