@@ -46,7 +46,7 @@ type Obj = Record<string, any>
 
 const STATUSES: TaskStatus[] = ['todo', 'running', 'waiting_user', 'waiting_agent', 'delivered', 'dropped']
 const OPS = ['deliver', 'effect_begin', 'effect_done', 'keep_going', 'placeholder_add', 'placeholder_filled', 'silence', 'ask', 'answer', 'read',
-  'plan_goal', 'plan_add', 'plan_set', 'plan_run', 'decide', 'lesson', 'user_equivalent']
+  'plan_goal', 'plan_add', 'plan_set', 'plan_run', 'decide', 'lesson', 'user_equivalent', 'report']
 
 const str = (v: unknown, max: number): string => (typeof v === 'string' ? v : v == null ? '' : String(v)).slice(0, max)
 const optStr = (v: unknown, max: number): string | null => (typeof v === 'string' && v ? v.slice(0, max) : null)
@@ -422,7 +422,9 @@ export function taskStateToolSpec(): { name: string; description: string; inputS
     name: 'task_state',
     description: "This project's local records; nothing is sent. read: open items (subagents too); every other op " +
       'is main conversation only. deliver: mark a task delivered (refused while a placeholder is open; saves a draft ' +
-      'delivery report under .agent/deliveries/ and answers its path). effect_begin / effect_done: a side effect (deploy, push, publish, send) by a stable key; ' +
+      'delivery report under .agent/deliveries/ and answers its path). report (subagents too): your Report blocks or ' +
+      '"Expected failure:" lines for failed steps, settled like blocks in your reply and saved under .agent/reports/ ' +
+      'instead of the chat; answers what closed and what is still open. effect_begin / effect_done: a side effect (deploy, push, publish, send) by a stable key; ' +
       'effect_begin answers when that key already ran, so it never runs twice. keep_going: answer the keep-going check. ' +
       'placeholder_add / placeholder_filled: an AGENT_PLACEHOLDER(<id>) stand-in in code. silence: a subject the plugin ' +
       'stopped that was not stuck. ask / answer: a question for the user (also .agent/pending.md). plan_goal, plan_add, ' +
@@ -436,6 +438,7 @@ export function taskStateToolSpec(): { name: string; description: string; inputS
         task: s(40, 'deliver (default: the one open task, else a new one)'),
         title: s(200, 'deliver, for a new task'),
         summary: s(600, 'deliver'),
+        report: s(6000, 'report: one or more blocks "Report: <step> failed. Cause: ... Evidence: ... Tried: ... Fix: ... Fixed:/Skipped:/Needs user: ..." or lines "Expected failure: <reason>"'),
         files: { type: 'array', maxItems: 50, items: { anyOf: [{ type: 'string', maxLength: 300 }, { type: 'object', properties: { path: { type: 'string', maxLength: 300 }, line: { type: 'integer', minimum: 0 } }, required: ['path'] }] }, description: 'deliver: changed files; placeholder_add: each marker' },
         key: s(120, 'effect_begin / effect_done: stable across retries'),
         request: s(300, 'effect_begin'),
@@ -483,6 +486,7 @@ export function applyOp(state: TaskState, input: unknown, ctx: OpCtx): OpResult 
   const m = (v: unknown, max: number) => clip(ctx.mask(oneLine(v)), max)
   const op = i.op
   if (typeof op !== 'string' || !OPS.includes(op)) return refuse(`Unknown op; use one of: ${OPS.join(', ')}.`)
+  if (op === 'report') return refuse("op report goes to the plugin's failure gate, not the task state; call the task_state tool with it.")
   if (op === 'read') return { state: s, answer: resumeNote(s, { mdPath: '.agent/task-state.md' }) || 'No open items in the task state.', changed: false, refused: false }
   if (ctx.subagent) return refuse('Only the main conversation can change the task state; op read is open to subagents.')
   if (isFileOp(op)) return refuse(`${op} writes a project file, not the task state; the task_state tool answers it.`)
