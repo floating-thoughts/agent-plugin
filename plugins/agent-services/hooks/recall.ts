@@ -2,6 +2,7 @@ import type { EngineInterface } from 'claude-code'
 import { b64Decode, concat } from './e2e'
 import { scrub } from './redact'
 import { NOTE_LABEL } from './review'
+import { receiptEvent } from './receipt'
 import { isRemoved } from './remove'
 
 type Obj = Record<string, any>
@@ -91,7 +92,7 @@ export function stamp(ts: string): string {
 
 const utf8Len = (s: string): number => new TextEncoder().encode(s).length
 
-export function recallText(said: readonly Said[], partial = false, max: number = RECALL_LIMITS.maxBytes): string | null {
+export function recallText(said: readonly Said[], partial = false, max: number = RECALL_LIMITS.maxBytes, kept?: (n: number) => void): string | null {
   if (!said.length) return null
   const lines = said.map((s) => `[${stamp(s.ts)}] ${s.text}`)
   const head = (kept: number, dropped: number): string => {
@@ -111,6 +112,7 @@ export function recallText(said: readonly Said[], partial = false, max: number =
     const body = lines.slice(dropped)
     const text = `${head(body.length, dropped)}\n\n${body.join('\n')}`
     if (utf8Len(text) <= max || body.length === 1) {
+      kept?.(body.length)
       if (utf8Len(text) <= max) return text
       const cut = new TextDecoder().decode(new TextEncoder().encode(text).slice(0, max - 40)).replace(/\uFFFD+$/, '')
       return `${cut}\n[message cut to fit]`
@@ -197,7 +199,7 @@ export async function readWindow(read: ReadBytes, size: number, now: number | nu
 }
 
 
-export async function recallFor($: EngineInterface, path: string, opts: { chunkBytes?: number } = {}): Promise<string | null> {
+export async function recallFor($: EngineInterface, path: string, opts: { chunkBytes?: number; kept?: (n: number) => void } = {}): Promise<string | null> {
   try {
     const st: Obj = (await $.fs.stat(path)) as any
     const size = typeof st?.size === 'number' ? st.size : 0
@@ -212,7 +214,7 @@ export async function recallFor($: EngineInterface, path: string, opts: { chunkB
       return b64Decode(String(r?.base64 ?? ''))
     }
     const w = await readWindow(read, size, now, { chunkBytes: opts.chunkBytes, deadline: Date.now() + RECALL_LIMITS.waitMs })
-    return recallText(w.said, w.partial)
+    return recallText(w.said, w.partial, RECALL_LIMITS.maxBytes, opts.kept)
   } catch {
     return null
   }
@@ -228,11 +230,14 @@ export async function recallStart($: EngineInterface, e: Obj, done: Obj): Promis
       } catch {}
     }
     if (!path) return done
-    const text = await recallFor($, path)
+    let count = 0
+    const text = await recallFor($, path, { kept: n => { count = n } })
     if (!text) return done
     const base: Obj = isObj(done) ? done : {}
     const prev = Array.isArray(base.additionalContext) ? base.additionalContext : []
-    return { ...base, additionalContext: [...prev, text] }
+    const result = { ...base, additionalContext: [...prev, text] }
+    if (count) receiptEvent('restored', count)
+    return result
   } catch {
     return done
   }

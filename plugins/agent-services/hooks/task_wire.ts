@@ -1,4 +1,5 @@
 import type { EngineInterface } from 'claude-code'
+import { deliveryReceipt, receiptEvent, receiptFlag, receiptHeld, receiptResetHold, receiptResolved, receiptWork } from './receipt'
 import { overrideActive } from './override'
 import { readAutonomy } from './autonomy'
 import { sha256Hex, utf8 } from './e2e'
@@ -9,7 +10,7 @@ import { engineStore } from './store'
 import { appendLines, applyOp, deliveryDraft, emptyState, isFileOp, isWriteOp, nextTaskId, parseTaskState, pendingLineOf, setSteps, taskStateToolSpec, upsertAgent, upsertQuestion, upsertTask, type DeliveryFacts, type OpCtx, type TaskState } from './task_state'
 import { decisionsSince, errorBrief, loadTaskState, noProjectNote, projectDir, projectFileOp, projectWriteDir, silenceHere, taskStateNote, taskStateOp, taskStatePaths, updateTaskState, writeChecked } from './task_state_io'
 import { vaultMask } from './vault'
-import { keepGoingDue, redirectTargetOf, stallDue, type KeepGoingLedger, type StallAbort, type StallCall, type StallLedger } from './watchdog'
+import { actionableWork, keepGoingDue, openWork, redirectTargetOf, stallDue, type KeepGoingLedger, type StallAbort, type StallCall, type StallLedger } from './watchdog'
 import { bindSession, finishedFromList, isFinished, onceKey, resetForTests as quietReset, sameAsLast } from './quiet'
 import { continueVia, stallOwnAbort, stallPersonPrompt, stallToolEnd } from './stall'
 import { jobsFromList, listJobs } from './jobs'
@@ -212,12 +213,15 @@ export async function taskStateTool($: EngineInterface, e: Obj): Promise<{ resul
     const proof = input.op === 'deliver' ? await deliveryCheck($) : null
     if (proof?.refuse && !overrideActive()) return { result: proof.text }
     let answer = ''
+    let repeated = false
     const r = await update($, (s) => {
       const res = applyOp(prep ? prep(s) : s, input, ctx)
       answer = res.answer
+      repeated = res.repeated === true
       return res.changed ? res.state : null
     }, { create: true })
     if (r.state === null) return { result: r.note ?? 'The task state was not changed (no cause was reported); carry on without it.' }
+    if (repeated) receiptEvent('repeat')
     let more = ''
     if (input.op === 'ask' && /^Question \S+ recorded/.test(answer)) more = await pendingAsked($, r.state, /^Question (\S+) recorded/.exec(answer)![1]!, String(input.undo ?? ''))
     if (input.op === 'answer' && /^Recorded the answer to /.test(answer)) more = await pendingTicked($, r.state, String(input.id ?? '').trim())
@@ -377,10 +381,14 @@ async function captureAgents($: EngineInterface, listed: Obj[], state: TaskState
 }
 
 
+let workAfterHold = new WeakMap<Obj, () => void>()
+
 export function callStart(e: Obj): void {
   try {
     const now = Date.now()
     const agent = typeof e?.agentId === 'string' && e.agentId ? e.agentId : null
+    const worked = !agent && receiptWork()
+    if (worked) workAfterHold.set(e, worked)
     if (agent) seen[agent] = { startedAt: seen[agent]?.startedAt ?? now, lastToolAt: now }
     const id = e?.tool_use_id
     if (typeof id !== 'string' || !id || (['Agent', 'Task', 'ExitPlanMode', 'Monitor', 'Workflow'].includes(String(e.tool)) || String(e.tool).startsWith('AskUser')) || e.run_in_background === true) return
@@ -397,6 +405,7 @@ export function permissionChecked(e: Obj, verdict: Obj): void {
 
 export function callEnd(e: Obj, ran: Obj): Obj {
   try {
+    if (ran && ran.deny === undefined && ran.isError !== true) workAfterHold.get(e)?.()
     resumeToolDone(e, ran)
     const id = e?.tool_use_id
     if (typeof id === 'string') delete calls[id]
@@ -445,6 +454,7 @@ export async function taskPromptIn($: EngineInterface, e: Obj, rt: Promise<unkno
   if (!e || e.agentId) return e
   try {
     if (['composer', 'sdk', 'bridge'].includes(e.origin?.kind)) {
+      receiptResetHold()
       personAt = Date.now()
       stallPersonPrompt()
     }
@@ -551,13 +561,23 @@ export async function taskTick(
       state: state ? { ...state, silenced } : null,
       ledger: stallLedger,
     }, at, table)
+    for (const [key, mark] of Object.entries(plan.ledger)) {
+      if (mark === stallLedger[key]) continue
+      if (key.startsWith('agent:') || key.startsWith('task:')) receiptFlag(key.slice(key.indexOf(':') + 1))
+      if (key.startsWith('turn:')) receiptFlag(key)
+    }
     stallLedger = plan.ledger
     const paired = plan.notifies.length === plan.aborts.length
     const failed: string[] = []
+    const targets = plan.aborts.map(a => a.kind === 'turn' ? 'turn:' + a.turnId : a.kind === 'agent' ? a.agentId : a.taskId)
+    for (const target of targets) receiptFlag(target)
     for (let i = 0; i < plan.aborts.length; i++) {
       const a = plan.aborts[i]!
       if (!(await stopOne($, a))) failed.push(a.subject)
-      else if (paired) await reachNotify($, `stop:${a.subject}`, plan.notifies[i]!, REACH_ALWAYS)
+      else {
+        receiptResolved(targets[i]!, 'stopped')
+        if (paired) await reachNotify($, `stop:${a.subject}`, plan.notifies[i]!, REACH_ALWAYS)
+      }
     }
     if (!paired && !failed.length) for (const n of plan.notifies) await reachNotify($, `stop:${n.slice(0, 80)}`, n, REACH_ALWAYS)
     const kept = (text: string) => !failed.some((s) => text.includes(s))
@@ -610,6 +630,10 @@ export async function keepGoingStop($: EngineInterface, e: Obj, done: Obj, usage
     if (!go.ok) {
       queue(null, go.say)
       return done
+    }
+    if (!overrideActive()) {
+      const steps = new Set(openWork(state).steps)
+      receiptHeld('steps', actionableWork(state).items.filter(id => steps.has(id)).length)
     }
     return { ...done, block: kg.block }
   } catch {
@@ -765,8 +789,10 @@ export async function deliveryPath($: EngineInterface, dir: string, taskId: stri
 }
 
 async function deliverySaved($: EngineInterface, state: TaskState, taskId: string): Promise<string> {
-  const draft = await deliveryDraftOf($, state, taskId)
-  if (!draft) return ''
+  const body = await deliveryDraftOf($, state, taskId)
+  if (!body) return ''
+  const line = await deliveryReceipt()
+  const draft = line ? body.trimEnd() + '\n\n' + line + '\n' : body
   try {
     const dir = await projectWriteDir($)
     if (!dir) return `\n${draft}`
@@ -795,11 +821,13 @@ async function reportSaved($: EngineInterface, input: Obj, agent: string): Promi
     const format = 'Format: "Report: <step> failed. Cause: <cause>. Evidence: <a check you ran after the failure>. Tried: ' +
       '<what you tried>. Fix: <the fix>." ending with "Fixed: <the run that verified it>", "Skipped: <reason>" or "Needs ' +
       'user: <the exact step>", or one line "Expected failure: <reason>".'
+    const worked = !agent && receiptWork()
     const r = reportFromTool(agent, text)
     if (!r.blocks) {
       const left = r.open.length ? ` Still open: ${r.open.join('; ')}.` : ''
       return `Nothing was recorded: the report field holds no block that starts with "Report:" and no line "Expected failure:" (or only blocks already read). ${format}${left}`
     }
+    if (worked && r.closed.length) worked()
     const now = new Date()
     const p2 = (n: number) => String(n).padStart(2, '0')
     const session = String(await Promise.resolve($.session.id()).catch(() => '') ?? '').slice(0, 8) || 'session'
@@ -834,6 +862,7 @@ async function reportSaved($: EngineInterface, input: Obj, agent: string): Promi
 }
 
 export function taskWireResetForTest(): void {
+  workAfterHold = new WeakMap()
   calls = {}
   seen = {}
   mainTurn = null

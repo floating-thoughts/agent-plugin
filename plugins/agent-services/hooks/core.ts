@@ -7,6 +7,7 @@ import { Receipts } from './receipts'
 import { sha256Hex } from './e2e'
 import { pyRound } from './pyfmt'
 import { Records } from './records'
+import { receiptUsage } from './receipt'
 import { SessionSummary } from './summary'
 import type { Clock, GateState, KV, Random, SvcResult, Transport } from './engine_types'
 import { filesAnswer, install, KIT_WAIT_MS, KitFilesError, kitJob, onDisk, type KitFilesOptions, type KitResult, type ServedFile } from './kit_files'
@@ -770,6 +771,7 @@ export class Core {
       if (typeof e.model === 'string' && u !== null) {
         const model = e.model
         const main = s.mainModel
+        receiptUsage(agent, model, u, main)
         this.spawn(() => this.counters.route(sid, model, { input: u.input!, output: u.output!, cache_read: u.cache_read!, cache_write: u.cache_write! }, main))
       }
       return answer()

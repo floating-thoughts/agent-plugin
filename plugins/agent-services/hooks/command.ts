@@ -37,6 +37,8 @@ import { engineCommand, registerSignedIn } from './engines'
 import { jobsCommand } from './jobs_view'
 import { inboxCommand } from './inbox'
 import { auditCommand } from './audit_log'
+import { clearReceiptMemory } from './receipt'
+import { receiptCommand } from './receipt_view'
 import { mcpCommand } from './mcp_check'
 import { sealedCommand } from './sealed_wire'
 import { clearRules, supportContact } from './rules'
@@ -53,7 +55,7 @@ export const HINT_HEAD = '[login [<email>] | logout | sharing [on_backfill | on_
   'page on|off | mail on|off] | methods [approve | auto on|off | revert] | routing [off | suggest | strict] | ' +
   'models [set models=<list> efforts=<list> top=<model>:<effort> | clear | use [<model>] [<effort>] | use off | table] | ' +
   'update [auto on|off] | info [data | ' +
-  'hooks | log [<day>]] | explain on|off | checkpoint judge on|off | override [on | off | allow on|off] | mcp check [<server>] | remove'
+  'hooks | log [<day>]] | explain on|off | checkpoint judge on|off | override [on | off | allow on|off] | mcp check [<server>] | receipt [today | week] [list | share] | remove'
 export const HINT_ADMIN = ' | company [mail on|off] | members [add <email> | remove <email>]'
 export const HINT_TAIL = ' | inbox | audit]'
 export const ASK_CLAUDE = ' For status, setup, savings, background jobs, a self-check or a rewind of files, ask Claude.'
@@ -1787,7 +1789,7 @@ export function engineDeps($: EngineInterface, o: EngineOptions): CommandDeps {
         const own = String((await Promise.resolve($.env.get('CLAUDE_PLUGIN_DATA')).catch(() => '')) ?? '').trim()
         return [await dataDir($), ...(own ? [own.replace(/[\\/]+$/, '')] : [])]
       },
-      stopLog: () => o.outbox?.stop(),
+      stopLog: () => { clearReceiptMemory(); o.outbox?.stop() },
       allowed: async (dir) => dataDirAllowed(dir, (await engineDirs($)).configDir),
     },
   }
@@ -1848,6 +1850,7 @@ export function serveCommand(
   }))
   on('command.run', { command: COMMAND_NAME }, async ($: EngineInterface, e: { args?: string }) => {
     const args = String(e?.args ?? '')
+    if (/^receipt(?:\s|$)/i.test(args.trim())) return { text: await receiptCommand($, args.trim().split(/\s+/).slice(1)) }
     if (/^override(?:\s|$)/i.test(args.trim())) return { text: await overrideCommand($, engineStore($), args.trim().split(/\s+/).slice(1)) }
     const cmd = await servedCommand($)
     const text = await cmd.run(args)

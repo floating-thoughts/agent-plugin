@@ -26,7 +26,8 @@ import { inboxPrompt } from './inbox'
 import { engineStore } from './store'
 import { evidenceRun } from './evidence'
 import { registerUndo, undoTool } from './snapshot'
-import { overrideTool, registerOverride } from './override'
+import { receiptHeld } from './receipt'
+import { overrideActive, overrideTool, registerOverride } from './override'
 import { ownershipContext, ownershipPrompt } from './ownership'
 import { registerTools } from './tools'
 
@@ -214,9 +215,12 @@ export async function stopCheck($: EngineInterface, e: Obj, next: Next): Promise
   if (out === done || out?.block === undefined) {
     const last = String(e?.last_assistant_message ?? '')
     const recent: unknown = done?.block === undefined && reportHasOpen('') ? await recentRows($, 60) : []
-    const block = done?.block === undefined ? reportStop('', last, turnTexts(recent, last)) : null
+    let left = 0
+    const block = done?.block === undefined ? reportStop('', last, turnTexts(recent, last), n => { left = n }) : null
     if (!block) return nudgeHeld($, e, out)
-    return (await continueVia($, 'report', 'stop')).ok ? { ...done, block } : done
+    if (!(await continueVia($, 'report', 'stop')).ok) return done
+    if (left && !overrideActive()) receiptHeld('failures', left)
+    return { ...done, block }
   }
   return (await continueVia($, 'promise', 'stop')).ok ? out : done
 }

@@ -40,7 +40,7 @@ export type OpCtx = {
   now: string; session: string; mask: (text: string) => string; subagent?: boolean
   markers?: Record<string, string[]>
 }
-export type OpResult = { state: TaskState; answer: string; changed: boolean; refused: boolean }
+export type OpResult = { repeated?: boolean; state: TaskState; answer: string; changed: boolean; refused: boolean }
 
 type Obj = Record<string, any>
 
@@ -496,7 +496,10 @@ export function applyOp(state: TaskState, input: unknown, ctx: OpCtx): OpResult 
     const key = m(i.key, 120)
     if (!key) return refuse('effect_begin needs a key.')
     const old = s.effects.find((e) => e.key === key)
-    if (old?.state === 'executed') return refuse(`Not run again: "${key}" was already executed at ${old.at} (session ${old.session}). Tell the user it is done; repeat it only if they confirm.`)
+    if (old?.state === 'executed') return {
+      repeated: !old.untrusted && ['deploy', 'push', 'publish', 'send'].includes(old.kind),
+      ...refuse(`Not run again: "${key}" was already executed at ${old.at} (session ${old.session}). Tell the user it is done; repeat it only if they confirm.`),
+    }
     if (old?.state === 'started') return refuse(`"${key}" was already started at ${old.at} (session ${old.session}). Check whether it ran; if it did not, record effect_done with state failed, then begin again.`)
     const e: Effect = { key, request: m(i.request, 300), kind: m(i.kind, 40) || 'other', state: 'started', at: ctx.now, session: ctx.session, detail: null }
     return done({ ...s, effects: [...s.effects.filter((x) => x.key !== key), e] }, `Recorded "${key}" as started; record effect_done when it has run.`)

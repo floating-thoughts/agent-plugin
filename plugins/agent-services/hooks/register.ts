@@ -7,6 +7,7 @@ import { briefed, flowAfter, flowLock, flowPrompt, flowSessionStart, flowStart, 
 import { Guard } from './guard'
 import { FLUSH_EVERY_MS, Outbox } from './outbox'; import { PANEL_EVERY_MS } from './panel'
 import { gatePlaces, holdWrite, methodsStart, planExit, planModeSeen, pushAgain, pushLessons, pushStart } from './phase'
+import { receiptIdle, receiptResetHold, receiptResolved, receiptSpawn, startReceipt } from './receipt'
 import { PRICES } from './prices'
 import { engineStore, type KV } from './store'
 import { Svc, type HttpAnswer } from './svc'
@@ -117,6 +118,7 @@ async function build($: EngineInterface): Promise<Rt | null> {
     const now = () => Date.now()
     const fs = engineFs($)
     const readText = async (p: string) => maybe(async () => String(await $.fs.read(p)))
+    if (typeof id === 'string' && id) startReceipt(store, id, () => readText(`${dir}/methods.md`))
     const setStatus = (text: string): void => {
       try {
         $.ui.status(withPending(text))
@@ -257,6 +259,7 @@ export const register: Register = (on) => {
     const base: Ev = a?.action === 'rewrite' && a.set ? { ...e, model: a.set.model } : e; const brief: Ev = await c.stage('brief', briefed($, a, base), base)
     const ev: Ev = await c.stage('background rule', spawnGated(brief), brief); const spawned: Ev = await spawnRun($, e, ev, next, ready($), true, c)
     if (spawned && typeof spawned.agentId === 'string') {
+      if (a?.action === 'rewrite' && spawned.deny === undefined) receiptSpawn(spawned.agentId, ev.model)
       show($, (await c.stage('dispatched record', send($, 'dispatched', agent, { call, child: spawned.agentId }), null, true))?.notice)
     }
     return spawned
@@ -292,6 +295,7 @@ export const register: Register = (on) => {
   })(), o, e, 'deny') }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e: Ev, next) => {
+    if (!e.agentId) { receiptResetHold(); if (e.turnId && e.reason === 'answer') receiptResolved('turn:' + e.turnId) }
     const done = await next(e); budgetTurn(e); void snapTurnEnd($, e, ready($)); void sealedTurnEnd($, e); await flowTurnEnd($, e, ready($)); await cacheTurnEnd($, e, ready($))
     const u: Ev | null = withRealWindow(await maybe(() => $.session.usage({ breakdown: 'summary' }))); notePlan(u)
     const a = await send($, 'turn_end', e.agentId ?? null, {
@@ -355,6 +359,7 @@ export const register: Register = (on) => {
   }).catch(($, e, next) => next(e))
 
   on('command.run', { command: 'clear' }, async ($, e: Ev, next) => {
+    receiptResetHold()
     const a = await send($, 'clear', null, {})
     const done = await next(e)
     show($, a?.notice)
@@ -366,7 +371,7 @@ export const register: Register = (on) => {
     show($, a?.notice, true)
     const r = await ready($)
     if (r) {
-      await capped(Promise.all([r.core.idle(), r.wiring.idle(), sealedEnd()]).then(() => undefined), r.sleep, END_WAIT_MS, undefined)
+      await capped(Promise.all([r.core.idle(), r.wiring.idle(), sealedEnd(), receiptIdle()]).then(() => undefined), r.sleep, END_WAIT_MS, undefined)
       await capped(r.outbox.flush(), r.sleep, END_WAIT_MS, undefined)
     }
     return next(e)

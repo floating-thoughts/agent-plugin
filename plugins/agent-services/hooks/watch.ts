@@ -1,6 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 import { overNext, overOut, overrideActive } from './override'
 import { RX_INPUT_MAX, riskyPattern, rulesLive, rulesTable } from './rules'
+import { receiptHeld } from './receipt'
 import { keepGoingStop, taskNoteAgain, taskTick } from './task_wire'
 import { resumeSubagentStop } from './resume'
 import { evidenceJobEnd } from './evidence'
@@ -214,7 +215,7 @@ function withHwHint(e: Obj, ran: Obj): Obj {
   }
 }
 
-function selfCheck(t: Table, owner: string | null, listed: unknown, at: number): string | null {
+function selfCheck(t: Table, owner: string | null, listed: unknown, at: number, dueCount?: (n: number) => void): string | null {
   const running = Array.isArray(listed)
     ? new Set(listed.filter((x: Obj) => /running|pending/i.test(String(x?.status ?? ''))).map((x: Obj) => x.id))
     : null
@@ -230,6 +231,7 @@ function selfCheck(t: Table, owner: string | null, listed: unknown, at: number):
   }
   autoTasks = [...keep, ...due.map((x) => ({ ...x, isChecked: true }))]
   if (!due.length) return null
+  dueCount?.(due.length)
   for (const task of due) shellAsked[task.id] = at
   const s = t.self_check ?? {}
   const lines = due.map((x) => fill(s.line, { tool: x.tool, command: x.command, task: x.id, minutes: mins(at - x.startedAt), output: x.output || s.no_output || '' }))
@@ -258,8 +260,13 @@ export async function watchStop($: EngineInterface, e: Obj, next: (e: Obj) => Pr
   const done = await next(e)
   try {
     if (!done || done.block !== undefined) return done
-    const check = selfCheck(t, null, e.background_tasks, at)
-    if (check !== null) return (await continueVia($, 'self_check', 'stop', { at })).ok ? { ...done, block: check } : done
+    let jobs = 0
+    const check = selfCheck(t, null, e.background_tasks, at, n => { jobs = n })
+    if (check !== null) {
+      if (!(await continueVia($, 'self_check', 'stop', { at })).ok) return done
+      if (!overrideActive() && Array.isArray(e.background_tasks)) receiptHeld('jobs', jobs)
+      return { ...done, block: check }
+    }
     return await keepGoingStop($, e, done, (l) => alertsOf(l).length > 0)
   } catch {
     return done
