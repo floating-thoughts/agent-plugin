@@ -332,7 +332,7 @@ export const register: Register = (on) => {
     const a = await send($, 'prompt', e.agentId ?? null, { origin: e.origin?.kind ?? null })
     show($, a?.notice, a?.action === 'inject')
     const blocks = a?.action === 'inject' && a.context && a.context.length ? [a.context.join('\n')] : []
-    blocks.push(...(await sourceNotes(ready($), e.agentId)), ...(await pushLessons(ready($), e.agentId, () => $.session.cwd())), ...(await flowPrompt($, e, ready($))), ...(await watchPrompt($, e)), ...mcpPromptNote(e), ...(await overridePrompt($, e)))
+    blocks.push(...(await sourceNotes(ready($), e.agentId)), ...(await pushLessons(ready($), e.agentId, () => $.session.cwd())), ...(await flowPrompt($, e, ready($))), ...(await overridePrompt($, e)), ...(await watchPrompt($, e)), ...mcpPromptNote(e))
     const note = !e.agentId && (await ready($)) ? await onboardingNote($) : null
     if (note) blocks.push(note)
     return blocks.length ? next({ ...e, context: [...(e.context ?? []), ...blocks] }) : next(e)

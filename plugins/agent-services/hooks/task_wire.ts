@@ -5,7 +5,7 @@ import { readAutonomy } from './autonomy'
 import { sha256Hex, utf8 } from './e2e'
 import { deliverGate, fillNote, gateFiles, idParts, releaseCommandDenied, releaseCommandHit, validatePlaceholder } from './placeholders'
 import { redact } from './redact'
-import { rulesLive, rulesTable } from './rules'
+import { rulesLive, rulesTable, runsIn } from './rules'
 import { engineStore } from './store'
 import { appendLines, applyOp, deliveryDraft, emptyState, isFileOp, isWriteOp, parseTaskState, pendingLineOf, resumeNote, setSteps, taskStateToolSpec, upsertAgent, upsertQuestion, upsertTask, type DeliveryFacts, type OpCtx, type TaskState } from './task_state'
 import { decisionsSince, errorBrief, loadTaskState, localDate, missWait, noProjectNote, pause, projectDir, projectFileOp, projectWriteDir, readShared, silenceHere, taskStateNote, taskStateOp, taskStatePaths, updateTaskState, writeChecked } from './task_state_io'
@@ -655,6 +655,7 @@ export async function taskTick(
     const paired = plan.notifies.length === plan.aborts.length
     const failed: string[] = []
     const running: string[] = []
+    const agentDecides = runsIn.harness === 'opencode' || runsIn.harness === 'antigravity'
     const targets = plan.aborts.map(a => a.kind === 'turn' ? 'turn:' + a.turnId : a.kind === 'agent' ? a.agentId : a.taskId)
     for (const target of targets) receiptFlag(target)
     for (let i = 0; i < plan.aborts.length; i++) {
@@ -664,10 +665,10 @@ export async function taskTick(
       if (stopped === false) failed.push(a.subject)
       else {
         if (stopped) receiptResolved(targets[i]!, 'stopped')
-        if (paired) await reachNotify($, `stop:${a.subject}`, stopped ? plan.notifies[i]! : unstopped(plan.notifies[i]!), REACH_ALWAYS)
+        if (paired && !agentDecides) await reachNotify($, `stop:${a.subject}`, stopped ? plan.notifies[i]! : unstopped(plan.notifies[i]!), REACH_ALWAYS)
       }
     }
-    if (!paired && !failed.length) for (const n of plan.notifies) await reachNotify($, `stop:${n.slice(0, 80)}`, n, REACH_ALWAYS)
+    if (!paired && !agentDecides && !failed.length) for (const n of plan.notifies) await reachNotify($, `stop:${n.slice(0, 80)}`, n, REACH_ALWAYS)
     const kept = (text: string) => !failed.some((s) => text.includes(s))
     const said = (text: string) => (running.some((s) => text.includes(s)) ? unstopped(text) : text).replace(' call "" ', ' call ')
     const prompts = plan.prompts.filter(kept).map(said)

@@ -24,6 +24,7 @@ type Table = {
   kept?: string
   self_check?: Texts & { still_minutes?: number }
   stall?: { auto_task_still_minutes?: number }
+  keep_going?: { each_prompt?: string }
   shells?: Texts
   wall?: Texts
   alerts?: { lines?: Record<string, number>; by_reset?: Record<string, number>; labels?: Record<string, string>; note?: string; toast?: string; unknown_reset?: string }
@@ -488,12 +489,20 @@ export function alertsOf(limits: unknown): { key: string; toast: string; note: s
   return out
 }
 
+function keepGoingLine(e: Obj): string[] {
+  const line = table()?.keep_going?.each_prompt
+  if (typeof line !== 'string' || !line || overrideActive()) return []
+  if (!['composer', 'sdk', 'bridge'].includes(e?.origin?.kind) || typeof e.text !== 'string') return []
+  return /^\s*(?:$|[<\/])/.test(e.text) ? [] : [line]
+}
+
 export async function watchPrompt($: EngineInterface, e: Obj): Promise<string[]> {
   await rulesLive()
+  const notes: string[] = []
   try {
     if (e?.agentId || !table()) return []
+    notes.push(...keepGoingLine(e))
     shellsQueued = false
-    const notes: string[] = []
     const usage = await $.session.usage()
     for (const a of alertsOf(usage?.rateLimits)) {
       if (alertsGiven.includes(a.key)) continue
@@ -505,7 +514,7 @@ export async function watchPrompt($: EngineInterface, e: Obj): Promise<string[]>
     }
     return notes
   } catch {
-    return []
+    return notes
   }
 }
 

@@ -16,7 +16,7 @@ import { checkpointToolName, explicitFor, noteCallBrief, noteCallExplicit, noteC
 import { ADVICE_LABEL, adviceIn, takeTurn } from './delegate'
 import { nudgeIsOff, nudgeShown } from './checkpoint_nudge'
 import { judgeGate, judgePrompt, judgeServer, judgeSignedOut, judgeTurnNow } from './checkpoint_judge'
-import { RX_INPUT_MAX, servedRegex } from './rules'
+import { runsIn, RX_INPUT_MAX, servedRegex } from './rules'
 import { companyIndex, companyKey } from './sealed_wire'
 
 export { normpath, normPath } from './paths'
@@ -51,7 +51,7 @@ export function isCommit(cmd: string): boolean {
 const DEFS = (CONTRACT as unknown as { definitions: Record<string, { enum: string[] }> }).definitions
 export const SERVED_ROLES: readonly string[] = DEFS.ServedRole!.enum
 
-export const runsIn = { harness: 'claude-code', role: 'auto' }
+export { runsIn }
 export function setRunsIn(harness: string, role: string): void {
   Object.assign(runsIn, { harness, role })
   if (!SERVED_ROLES.includes(role)) (SERVED_ROLES as string[]).push(role)

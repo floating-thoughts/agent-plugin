@@ -11,6 +11,8 @@ type RulesSvc = {
   status?: () => Promise<Record<string, unknown>>
 }
 
+export const runsIn = { harness: 'claude-code', role: 'auto' }
+
 export const RULES_ROUTE = '/served/rules'
 export const RULES_OFF_LINE = 'The secret dump guard stays on; the command rules and secret masking are off: agent-services is signed out.'
 export const RULES_PENDING_LINE = 'Secret masking is not ready yet: the rule tables have not arrived.'
