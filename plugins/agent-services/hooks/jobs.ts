@@ -42,6 +42,7 @@ export const JOBS_FILE_MAX = 512 * 1024
 export const JOBS_STALLED_MAX = 50
 export const JOBS_VERSION = 1
 export const JOB_TOUCH_EVERY_MS = 30_000
+export const JOB_STALE_MS = 24 * 3600_000
 
 type Obj = Record<string, any>
 type Ready = Promise<unknown> | undefined
@@ -248,6 +249,22 @@ export function jobsBandLine(jobs: readonly Job[] | null): string | null {
   return parts.length ? `jobs: ${parts.join(', ')}` : null
 }
 
+export function settleJobs(jobs: Job[], now: number, finished?: (id: string) => boolean): Job[] {
+  if (!Array.isArray(jobs) || !Number.isFinite(now)) return jobs
+  const ended = new Set(jobs.filter((j) => j.kind !== 'shell' && !jobOpen(j)).map((j) => j.id))
+  const gone = (id: unknown): boolean => typeof id === 'string' && (ended.has(id) || (typeof finished === 'function' && finished(id)))
+  let out: Job[] | null = null
+  jobs.forEach((j, i) => {
+    if (j.status !== 'running' && j.status !== 'stalled') return
+    const last = j.last_activity_at || j.started_at || 0
+    const note = j.kind === 'shell' && gone(j.agent) ? 'closed with its subagent' : last > 0 && now - last >= JOB_STALE_MS ? 'no sign of life for 24 h' : null
+    if (note === null) return
+    out ??= [...jobs]
+    out[i] = { ...j, status: 'done_unverified', note, updated_at: now, ended_at: now, unread: false }
+  })
+  return out ?? jobs
+}
+
 export function jobsBandText(): string | null {
   return bandShown
 }
@@ -285,7 +302,11 @@ export async function readJobs($: EngineInterface): Promise<{ path: string | nul
     const p = await pathOf($)
     if (p === null) return { path: null, ok: false, jobs: [] }
     const raw = await readRaw($, p)
-    const jobs = raw.kind === 'ok' ? raw.ledger.jobs : []
+    let now = NaN
+    try {
+      now = Number(await $.clock.now())
+    } catch {}
+    const jobs = raw.kind === 'ok' ? settleJobs(raw.ledger.jobs, now, isFinished) : []
     if (raw.kind === 'ok' || raw.kind === 'absent') remember($, jobs)
     return { path: p, ok: raw.kind === 'ok', jobs }
   } catch {
@@ -307,13 +328,14 @@ export async function updateJobs($: EngineInterface, mutate: (jobs: Job[], now: 
     if (first.kind === 'error' || first.kind === 'newer') return null
     const base = first.kind === 'ok' ? first.ledger.jobs : []
     let seen = first.kind === 'ok' ? first.ledger.rev : 0
-    const out = mutate(base.map((j) => ({ ...j })), now)
-    if (!out) {
+    const mutated = mutate(base.map((j) => ({ ...j })), now)
+    const settled = settleJobs(mutated ?? base, now, isFinished)
+    if (!mutated && settled === base) {
       if (first.kind !== 'bad') remember($, base)
       return base
     }
     await ensureAgentIgnore($, dir)
-    let next = stampJobs(base, out, now)
+    let next = mutated ? settleJobs(stampJobs(base, mutated, now), now, isFinished) : settled
     if (first.kind === 'bad' && !(await setAside($, path, first.text, now))) return null
     let written: Job[] | null = null
     for (let attempt = 0; attempt < 2; attempt++) {

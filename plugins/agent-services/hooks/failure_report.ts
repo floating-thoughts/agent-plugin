@@ -131,7 +131,7 @@ export function reportBlocks(message: string): ReportBlock[] {
   const starts: { at: number; kind: 'report' | 'expected' }[] = []
   const rx = new RegExp(`^[ \\t>*_#-]*(?:\\*\\*)?(Report|Expected failure)\\b(?:\\*\\*)?${sep}`, 'gim')
   for (let m = rx.exec(text); m; m = rx.exec(text)) starts.push({ at: m.index, kind: /^expected/i.test(m[1]!) ? 'expected' : 'report' })
-  return starts.map((s, i) => {
+  const blocks = starts.map((s, i) => {
     let body = text.slice(s.at, i + 1 < starts.length ? starts[i + 1]!.at : text.length)
     if (s.kind === 'expected') body = body.split(/\r?\n/)[0]!
     body = body.slice(0, 2000)
@@ -147,6 +147,14 @@ export function reportBlocks(message: string): ReportBlock[] {
       fixed: field('Fixed'), skipped: field('Skipped'), needsUser: field('Needs user'),
     }
   })
+  const out: ReportBlock[] = []
+  for (const b of blocks) {
+    const prev = out[out.length - 1]
+    if (b.kind === 'expected' && prev?.kind === 'report' && !prev.fixed && !prev.skipped && !prev.needsUser) {
+      out[out.length - 1] = { ...prev, kind: 'expected', text: prev.text + b.text }
+    } else out.push(b)
+  }
+  return out
 }
 
 export function failureGap(text: string, closed: readonly string[] = []): string | null {
