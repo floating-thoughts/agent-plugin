@@ -421,8 +421,8 @@ export function taskStateToolSpec(): { name: string; description: string; inputS
   return {
     name: 'task_state',
     description: "This project's local records; nothing is sent. read: open items (subagents too); every other op " +
-      'is main conversation only. deliver: mark a task delivered (refused while a placeholder is open; answers a draft ' +
-      'delivery report). effect_begin / effect_done: a side effect (deploy, push, publish, send) by a stable key; ' +
+      'is main conversation only. deliver: mark a task delivered (refused while a placeholder is open; saves a draft ' +
+      'delivery report under .agent/deliveries/ and answers its path). effect_begin / effect_done: a side effect (deploy, push, publish, send) by a stable key; ' +
       'effect_begin answers when that key already ran, so it never runs twice. keep_going: answer the keep-going check. ' +
       'placeholder_add / placeholder_filled: an AGENT_PLACEHOLDER(<id>) stand-in in code. silence: a subject the plugin ' +
       'stopped that was not stuck. ask / answer: a question for the user (also .agent/pending.md). plan_goal, plan_add, ' +

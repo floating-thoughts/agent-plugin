@@ -1,4 +1,6 @@
 import type { EngineInterface } from 'claude-code'
+import { judgeCompacted, judgeGate, judgeTakeEarly } from './checkpoint_judge'
+import type { JudgeFacts } from './checkpoint_judge'
 import { sha256Hex } from './e2e'
 import { checkpointToolName } from './flow_state'
 import { NOTE_LABEL, SUGGESTION_PREFIX } from './review'
@@ -57,6 +59,7 @@ export const nudgeState = (): State => ({ ...st })
 
 export function nudgeCompacted(now: number): void {
   st = fresh(now)
+  judgeCompacted()
 }
 
 function spanOver(now: number): void {
@@ -107,13 +110,37 @@ export function nudgeTurnEnd(now: number, contextTokens: number | null): void {
   st.note = note
 }
 
+export function nudgeJudgeFacts(contextTokens: number | null): JudgeFacts {
+  if (userCheckpoint) return { pending: false, early: false, off: true }
+  const min = servedInt('checkpoint', 'min_tokens', 0)
+  const big = min !== null && contextTokens !== null && contextTokens >= min
+  const idle = st.note === null && st.shown === null && !st.holdDue && !st.spanUsed
+  return { pending: st.note !== null, early: idle && big }
+}
+
+export function nudgeUserCheckpointForTest(on: boolean): void {
+  userCheckpoint = on
+}
+
 export function nudgeNotes(): string[] {
+  if (userCheckpoint) return []
+  if (st.note === null && st.shown === null && !st.holdDue && !st.spanUsed && judgeTakeEarly()) {
+    const why = servedText('checkpoint', 'why_milestone')
+    const note = why ? servedText('checkpoint', 'span_note', { tool: tool(), why }) : null
+    if (why && note) {
+      st.spanUsed = true
+      st.why = why
+      st.note = note
+    }
+  }
   const n = st.note
-  if (!n || userCheckpoint) return []
+  if (!n) return []
+  const g = judgeGate()
+  if (g.hold) return []
   st.note = null
   st.shown = null
   nudgeShown(st.why)
-  return [`${label} ${n}`]
+  return [`${label} ${n}${g.line ? ' ' + g.line : ''}`]
 }
 
 export function nudgeStop(lastMessage: unknown, now: number): string | null {

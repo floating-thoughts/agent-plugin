@@ -26,6 +26,7 @@ import { autoTakenNoteText, framing, hasUpdateNote, lineDiff, NOTE_LABEL, pendin
   updateNoteText } from './review'
 import { bandSetup, setBandExplain } from './band'
 import { EXPLAIN_KEY, explainOn } from './explain'
+import { JUDGE_KEY, judgeStatusLine, judgeUserOn, setJudgeUser } from './checkpoint_judge'
 import { ORG_PAUSED_LINE, ORG_SAVINGS_TEXT, ORG_SET_TEXT, orgAdmin, orgChoice, orgNotice, sharingQuestion } from './org'
 import { hooksStatusLine, hooksSummary, hooksText } from './hooks_list'
 import { dataDirAllowed, removeAll, removedMarker, resetRemoved, type RemoveDeps } from './remove'
@@ -52,7 +53,7 @@ export const HINT_HEAD = '[login [<email>] | logout | sharing [on_backfill | on_
   'page on|off | mail on|off] | methods [approve | auto on|off | revert] | routing [off | suggest | strict] | ' +
   'models [set models=<list> efforts=<list> top=<model>:<effort> | clear | use [<model>] [<effort>] | use off | table] | ' +
   'update [auto on|off] | info [data | ' +
-  'hooks | log [<day>]] | explain on|off | override [on | off | allow on|off] | mcp check [<server>] | remove'
+  'hooks | log [<day>]] | explain on|off | checkpoint judge on|off | override [on | off | allow on|off] | mcp check [<server>] | remove'
 export const HINT_ADMIN = ' | company [mail on|off] | members [add <email> | remove <email>]'
 export const HINT_TAIL = ' | inbox | audit]'
 export const ASK_CLAUDE = ' For status, setup, savings, background jobs, a self-check or a rewind of files, ask Claude.'
@@ -63,9 +64,10 @@ export const COMMAND_SPEC = {
 } as const
 
 export const KNOWN_COMMANDS = ['login', 'logout', 'sharing', 'methods', 'routing', 'models', 'update', 'info', 'remove',
-  'company', 'members', 'inbox', 'audit', 'explain', 'code', 'served']
+  'company', 'members', 'inbox', 'audit', 'explain', 'checkpoint', 'code', 'served']
 export const TOOL_WORDS = ['status', 'setup', 'check', 'jobs', 'auto']
-export const AUTH_FAIL_COMMANDS = ['status', 'login', 'code', 'logout', 'update', 'info', 'remove', 'check', 'audit', 'explain']
+export const AUTH_FAIL_COMMANDS = ['status', 'login', 'code', 'logout', 'update', 'info', 'remove', 'check', 'audit', 'explain',
+  'checkpoint']
 export const MOVED: Readonly<Record<string, string>> = {
   status: 'There is no status command any more: ask Claude for the agent-services status and it reads it for you.',
   setup: 'There is no setup command any more: ask Claude to finish the agent-services setup; you answer in the ' +
@@ -163,6 +165,9 @@ export const SETUP_WORDS: readonly (readonly [string, 'read' | 'dialog' | 'chang
   ['company view', 'read', 'shows what the user\'s company admin sees about them'],
   ['auto status', 'read', 'reads both automatic switches'],
   ['override allow off', 'change', 'turns the option "agent override" off'],
+  ['checkpoint judge off', 'change', 'stops the small model that picks the moment for checkpoint suggestions (the ' +
+    'counters alone time them)'],
+  ['checkpoint judge on', 'change', '(the default) lets a small model pick the moment for checkpoint suggestions'],
   ['override status', 'read', 'reads the override state'],
 ]
 export const SETUP_COMMANDS = SETUP_WORDS.map((w) => w[0])
@@ -554,6 +559,8 @@ export class Command {
         return this.d.audit ? this.d.audit() : this.usage
       case 'explain':
         return this.explain(rest)
+      case 'checkpoint':
+        return this.checkpointJudge(rest)
       default:
         return this.served(rest)
     }
@@ -612,6 +619,8 @@ export class Command {
       lines.push(await this.recordLine(), await this.methodsLine(), await this.routingLine(), AUTONOMY_LINE,
         hooksStatusLine(`${COMMAND} info hooks`))
       lines.push(...(await this.safe(() => this.d.panel?.() ?? Promise.resolve([] as string[]), [] as string[])))
+      const jl = judgeStatusLine(await this.safe(() => this.d.store.get(JUDGE_KEY), null))
+      if (jl) lines.push(jl)
       const n = (await this.safe(() => this.openQuestions(), [] as Question[])).length
       if (n) lines.push(`${n} setup choice${n === 1 ? '' : 's'} open: ask Claude to finish the agent-services setup.`)
       const contact = supportContact()
@@ -1570,6 +1579,30 @@ export class Command {
     return w === 'on'
       ? 'The band shows its explanations again on this computer when the pointer rests on a part of it.'
       : `The band's explanations are off on this computer. ${COMMAND} explain on turns them on again.`
+  }
+
+  private async checkpointJudge(rest: string[]): Promise<string> {
+    if ((rest[0] ?? '').toLowerCase() !== 'judge' || rest.length > 2) return this.usage
+    const w = (rest[1] ?? '').toLowerCase()
+    if (rest.length === 1) {
+      let stored: unknown
+      try {
+        stored = await this.d.store.get(JUDGE_KEY)
+      } catch {
+        return errorText('store_unavailable')
+      }
+      const on = judgeUserOn(stored)
+      return `The checkpoint judge is ${on ? 'on' : 'off'} on this computer. ${COMMAND} checkpoint judge ` +
+        `${on ? 'off' : 'on'} turns it ${on ? 'off' : 'on'}.`
+    }
+    if (w !== 'on' && w !== 'off') return this.usage
+    if (!(await safeSet(this.d.store, JUDGE_KEY, { on: w === 'on', at: this.d.now() }))) return errorText('store_unavailable')
+    setJudgeUser(w === 'on')
+    return w === 'on'
+      ? 'The checkpoint judge is on again on this computer: a small model reads the last few turns through this ' +
+        "session's own model client and moves checkpoint suggestions to a natural break point."
+      : `The checkpoint judge is off on this computer: checkpoint suggestions follow the counters alone. ${COMMAND} ` +
+        'checkpoint judge on turns it on again.'
   }
 
   private async routing(rest: string[]): Promise<string> {
