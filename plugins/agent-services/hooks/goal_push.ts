@@ -6,7 +6,7 @@ import type { Result, Svc } from './svc'
 type Runtime = { svc: Pick<Svc, 'authState' | 'call'>; store: KV }
 type PromptEvent = { origin?: { kind?: unknown } | null; agentId?: unknown; text?: unknown; attachments?: unknown }
 type Input = Record<string, unknown>
-type Ack = { account: string; claimId: string }
+type Ack = { account: string; claimId: string; session: string }
 
 let runtime: Runtime | null = null
 let ticking = false
@@ -16,6 +16,14 @@ let generation = 0
 let stopping = false
 let asked = false
 let asking = false
+
+async function sessionId($: EngineInterface): Promise<string> {
+  try {
+    return String(await $.session.id() ?? '')
+  } catch {
+    return ''
+  }
+}
 
 async function sessionPaths($: EngineInterface): Promise<{ root?: string; cwd?: string }> {
   const [root, cwd] = await Promise.all([
@@ -44,7 +52,7 @@ function refusedOwner(result: Result): boolean {
 }
 
 async function acknowledge(r: Runtime, ack: Ack): Promise<boolean> {
-  const result = await r.svc.call('POST', '/push/ack', { claim_id: ack.claimId }, { hook: 'background' })
+  const result = await r.svc.call('POST', '/push/ack', { session: ack.session, claim_id: ack.claimId }, { hook: 'background' })
   if (result.ok && awaitingAck === ack) awaitingAck = null
   return result.ok
 }
@@ -56,11 +64,11 @@ async function poll($: EngineInterface, r: Runtime, busy: () => boolean): Promis
   try {
     const account = await signedAccount(r)
     if (!account || before !== generation) return
+    const session = await sessionId($)
+    if (!session || before !== generation) return
     if (awaitingAck && !await acknowledge(r, awaitingAck)) return
     if (busy() || before !== generation) return
-    const paths = await sessionPaths($)
-    if (busy() || before !== generation) return
-    const result = await r.svc.call('POST', '/push/due', paths, { hook: 'background' })
+    const result = await r.svc.call('POST', '/push/due', { session }, { hook: 'background' })
     const body = result.body as { due?: unknown; prompt?: unknown; claim_id?: unknown; next_in_s?: unknown } | null
     if (refusedOwner(result)) rememberActive(account, false, before)
     if (!result.ok || (await signedAccount(r)) !== account || before !== generation) return
@@ -72,7 +80,7 @@ async function poll($: EngineInterface, r: Runtime, busy: () => boolean): Promis
     if (busy()) return
     await $.prompt.submit({ text: body.prompt })
     if (before !== generation || (await signedAccount(r)) !== account) return
-    awaitingAck = { account, claimId: body.claim_id }
+    awaitingAck = { account, claimId: body.claim_id, session }
     await acknowledge(r, awaitingAck)
   } catch {
   } finally {
@@ -99,19 +107,21 @@ export async function goalPushPrompt($: EngineInterface, e: PromptEvent): Promis
   const r = runtime
   const account = activeAccount
   if (!r || !canAsk() || !account || (await signedAccount(r)) !== account) return null
+  const session = await sessionId($)
+  if (!session) return null
   if (stopping) return 'Goal push stop is in progress.'
   stopping = true
   generation++
   try {
     const result = await Promise.race([
-      r.svc.call('POST', '/push/stop', { typed: true }),
+      r.svc.call('POST', '/push/stop', { session, typed: true }),
       $.clock.sleep(3500).then(() => null),
     ])
     const body = result?.body as { stopped?: unknown } | null
     if (result?.ok && typeof body?.stopped === 'boolean') {
       activeAccount = null
       awaitingAck = null
-      return body.stopped ? 'Goal push stopped.' : 'No active goal push to stop.'
+      return body.stopped ? 'Goal push stopped.' : 'No active goal push started in this session.'
     }
   } catch {
   } finally {
@@ -143,6 +153,8 @@ async function startGoalPush($: EngineInterface, r: Runtime, account: string, in
     return 'Give a final goal and done criteria of 1 to 1000 characters each.'
   }
   if (!canAsk()) return 'Goal push needs an attended session so the owner can confirm it.'
+  const session = await sessionId($)
+  if (!session) return 'Goal push needs a session ID.'
   const { root, cwd } = await sessionPaths($)
   const project = root ?? cwd
   if (!project) return 'Goal push needs a project path.'
@@ -160,7 +172,7 @@ async function startGoalPush($: EngineInterface, r: Runtime, account: string, in
     }).catch(() => null)
     if (choice !== label) return 'Goal push was declined.'
     if (before !== generation || (await accountOf(r.store)) !== account) return 'Goal push confirmation expired.'
-    const result = await r.svc.call('POST', '/push/start', { project, goal, done_criteria: criteria })
+    const result = await r.svc.call('POST', '/push/start', { session, project, goal, done_criteria: criteria })
     if (result.ok) {
       generation++
       awaitingAck = null
@@ -182,8 +194,11 @@ export async function goalPushTool($: EngineInterface, input: Input, agentId: un
   try {
     if (op === 'push_start') return await startGoalPush($, r, account, input, mask)
     if (op === 'push_status') return toolResult(await pushStatus(r, account))
+    const session = await sessionId($)
+    if (!session) return 'Goal push needs a session ID.'
     const { progress, evidence, goal_reached } = input
     const body = {
+      session,
       ...(progress !== undefined ? { progress: typeof progress === 'string' ? mask(progress) : progress } : {}),
       ...(evidence !== undefined ? { evidence: typeof evidence === 'string' ? mask(evidence) : evidence } : {}),
       ...(goal_reached !== undefined ? { goal_reached } : {}),

@@ -68,7 +68,7 @@ token is sent with your email address again.
 | Session start, and once a day, only after you chose to upload | the daily usage summary (below), one per day not yet uploaded, none from before your choice |
 | When you change the upload choice, and once before an unconfirmed upload | your choice as a consent record: purpose `usage_upload`, yes or no |
 | The band, the status line and your savings page refresh; a company admin's board (at most every 15 minutes) | only the signed request |
-| Goal push (owner only) | project path, goal and done criteria, session folder on polls, claim ID, progress and evidence, typed stop flag |
+| Goal push (owner only) | session id (not on status); start adds project path, goal and done criteria, acknowledgment the claim ID, progress its text and evidence, stop its typed flag; only that session is woken |
 
 The just-in-time event names are `resume`, `module_start`, `ui`, `index_request` or `delivery`; `index_request` comes only from a `lesson_lookup` tool call with that event.
 
@@ -119,7 +119,7 @@ servers seen connected) stays in the plugin store; a failure becomes one note to
 | Anti-abuse records: failed signed requests and lockouts, per IP address (not hashed) and per account | yes | about 10 to 15 minutes |
 | Daily usage summaries | as sent, one set per computer (a keyed hash of its install id) | 395 days; dropped after an account uploads nothing for 30 days |
 | Subagent, checkpoint and run-limit requests | not kept; one count per day, account, route and outcome | while the account exists |
-| Goal push timer | project path, goal, criteria, schedule, state, latest progress and evidence, pending claim | one row per owner account until replaced or erased |
+| Goal push timer | project path, goal, criteria, schedule, state, latest progress and evidence, pending claim, a hash of the starting session id | one row per owner account until replaced or erased |
 | Served content delivered (working methods, rule tables, toolbox packs, kits): part of the access and usage log | account id, per-session id, role, device id, phase or pack key, item versions and ids, when; no text from you | 24 months after the delivery, also after the account is deleted |
 | Weekly-email setting and sends; your methods channel | yes | while the account exists |
 | Consent records (weekly email, company summary, savings record, terms, privacy policy, business-use and 18+ declaration) | yes, with your account id, never your email | current answer while the account exists; older answers 3 years; after an erase kept under a random id |
