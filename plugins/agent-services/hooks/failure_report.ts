@@ -344,7 +344,7 @@ export function reportHasOpen(agent: string): boolean {
 }
 
 
-export function reportStop(agent: string, message: string, earlier: readonly string[] = []): string | null {
+export function reportStop(agent: string, message: string, earlier: readonly string[] = [], unreported?: (n: number) => void): string | null {
   try {
     const f = fr()
     const t = f?.texts
@@ -359,6 +359,7 @@ export function reportStop(agent: string, message: string, earlier: readonly str
     if (notes.length) return notes.join('\n\n')
     const left = open().filter((x) => x.asked < 2)
     if (left.length && t.need_report) {
+      unreported?.(left.length)
       for (const x of left) x.asked += 1
       const per = left.map((x) => {
         const s = { step: x.step }

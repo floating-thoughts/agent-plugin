@@ -2,6 +2,7 @@ import type { EngineInterface } from 'claude-code'
 import { ensureAgentIgnore } from './agent_files'
 import { CHECK_MAX } from './brief_check'
 import { redact } from './redact'
+import { receiptResolved } from './receipt'
 import { finishedFromList, finishedFromNotification, finishedFromSpawn, isFinished, markFinished, markLive } from './quiet'
 import { jobsDir } from './task_state_io'
 import { vaultMask } from './vault'
@@ -613,7 +614,10 @@ export async function jobsToolEnd($: EngineInterface, e: Obj, done: Obj, rt?: Re
     const resumeId = tool === 'SendMessage' && ok ? str(e.to) ?? str(e.agentId_to) ?? str(e.recipient) ?? str(e.agent_id) : null
     const agent = str(e.agentId)
     if (ok && (tool === 'Agent' || tool === 'Task')) finishedFromSpawn(done.result)
-    if (stopId) markFinished(stopId)
+    if (stopId) {
+      receiptResolved(stopId, 'stopped')
+      markFinished(stopId)
+    }
     if (resumeId) markLive(resumeId)
     const at = Date.now()
     const touch = agent !== null && at - (touchedAt.get(agent) ?? 0) >= JOB_TOUCH_EVERY_MS
@@ -638,6 +642,7 @@ export async function jobsToolEnd($: EngineInterface, e: Obj, done: Obj, rt?: Re
       }
       const resumed = resumeId ? jobs.find((j) => j.id === resumeId) : undefined
       if (resumed && resumed.status !== 'running' && resumed.status !== 'waiting') {
+        receiptResolved(resumed.id, 'restarted')
         putRow(jobs, { id: resumed.id, status: 'running', note: 'continued with SendMessage', attempts: (resumed.attempts ?? 1) + 1, last_activity_at: now }, now)
         changed = true
       }

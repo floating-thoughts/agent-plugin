@@ -44,7 +44,7 @@ export class Receipts {
   private kindOf(session: string, eventKind: string, out: Out): string | null {
     const action = out.action
     if (eventKind === 'dispatch' && action === 'rewrite') return 'route'
-    if (eventKind === 'pre_tool' && action === 'deny') return 'block'
+    if (eventKind === 'command_guard' && action === 'deny') return 'block'
     if (eventKind === 'compaction' && this.pending.delete(session + '\ncompaction')) return 'compaction'
     return null
   }

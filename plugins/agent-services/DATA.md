@@ -162,6 +162,8 @@ None of this is sent, except as listed in section 1.
 | `refs/agent-services/snap/<id>` in a project's git repository | working-tree snapshots taken when a prompt of yours starts (labelled in the undo list by the prompt's first 60 characters, secrets masked), before background subagents start and after turns that changed state; the newest 50 kept; never pushed by a normal branch push (a `git push --mirror` would send them) |
 | `agent-reports/<session>/` in the plugin's data folder | a subagent report over the served cap, kept until you delete it |
 
+Local receipts keep times, action types and small numbers by day and hashed session in the plugin store for 90 days (up to 500 events per session per day), even with the savings record off. Nothing from this log is uploaded. `/agent-services receipt share` overwrites `receipt/index.html` in the local data folder with counts, times, action types and the estimated cost difference only.
+
 **Your sign-in is stored unencrypted.** The plugin store is not encrypted: anyone using your account on this computer,
 and any software under it, including other plugins you install, can read the token and device key, and a copy works as your sign-in until the token is replaced or you sign out. Keeping this
 computer safe is your responsibility. `/agent-services logout` ends the sign-in on the service

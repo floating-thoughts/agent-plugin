@@ -1,4 +1,9 @@
 
+let finishedListener: ((id: string) => void) | null = null
+export function onFinished(listener: (id: string) => void): void {
+  finishedListener = listener
+}
+
 let bound: string | null = null
 let finished = new Map<string, true>()
 let silences = new Map<string, string>()
@@ -26,7 +31,10 @@ export function bindSession(id: string): void {
 }
 
 export function markFinished(id: string): void {
-  if (ok(id)) put(finished, id, true)
+  if (ok(id)) {
+    finishedListener?.(id)
+    put(finished, id, true)
+  }
 }
 
 export function markLive(id: string): void {

@@ -5,7 +5,7 @@ export type ToolSpec = {
   input_schema: Record<string, unknown>
 }
 
-export const CONTRACT_SHA256 = "5eac4a70a760cbc76e5a45b290b8d3031a8c092211c4d362000cc0071378b5ce"
+export const CONTRACT_SHA256 = "43b0d9d63bac663ed6ef023765a2bce06f99e56365992445de816ac180e56c05"
 
 export const API = "svc/1" as const
 export const PREFIX = "/svc/v1" as const

@@ -62,7 +62,7 @@ export class SessionSummary {
       if (cheaper(s.model, event.model, mainModel)) this.bump(sid, 0)
     } else if (kind === 'compaction' && (event.agent ?? null) === null && event.done === true && event.trigger !== 'precompute') {
       this.bump(sid, 1)
-    } else if (kind === 'pre_tool' && action === 'deny') {
+    } else if (kind === 'command_guard' && action === 'deny') {
       this.bump(sid, 2)
     }
   }

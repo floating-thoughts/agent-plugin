@@ -62,7 +62,7 @@ function family(model: string): string {
   return /\b(haiku|sonnet|opus|fable|mythos)\b/.exec(name.replace(/-/g, ' '))?.[1] ?? name
 }
 
-export function runSaving(entries: Iterable<Entry>, main: string | null, prices: Prices, overhead: number): RunSaving | null {
+export function runSaving(entries: Iterable<Pick<Entry, 'model' | 'counts'>>, main: string | null, prices: Prices, overhead: number): RunSaving | null {
   let usd = 0
   let used: string | null = null
   for (const e of entries) {

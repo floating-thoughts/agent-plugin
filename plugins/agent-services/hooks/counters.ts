@@ -5,6 +5,7 @@ import { localDayMs as localDay } from './pyfmt'
 
 export const COUNTER_PREFIX = 'cnt:'
 export const OPEN_PREFIX = 'cnt_open:'
+export const RECEIPT_PREFIX = 'receipt:'
 export const KEEP_DAYS = 90
 export const MAX_ROUTE_ROWS = 100
 export const MAX_INDEX_ROWS = 500
@@ -308,8 +309,9 @@ export async function sweep(store: KV, nowMs: number, dayOf: (ms: number) => str
   try {
     for (const key of await store.keys()) {
       let old = false
-      if (key.startsWith(COUNTER_PREFIX)) {
-        const day = key.slice(COUNTER_PREFIX.length, COUNTER_PREFIX.length + 10)
+      if (key.startsWith(COUNTER_PREFIX) || key.startsWith(RECEIPT_PREFIX)) {
+        const start = key.indexOf(':') + 1
+        const day = key.slice(start, start + 10)
         old = /^\d{4}-\d{2}-\d{2}$/.test(day) && day < cutoffDay
       } else if (key.startsWith(OPEN_PREFIX)) {
         const v = await store.get(key)
