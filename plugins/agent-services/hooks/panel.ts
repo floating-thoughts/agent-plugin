@@ -151,6 +151,21 @@ export function planOf(usage: unknown): Plan {
   }
 }
 
+export function withRealWindow<T>(usage: T): T {
+  try {
+    const u = isObj(usage) ? usage : null
+    const c = u && isObj(u.context) ? u.context : null
+    const b = c && isObj(c.breakdown) ? c.breakdown : null
+    const raw = b ? num(b.rawMaxTokens) : null
+    if (!u || !c || raw === null || raw <= 0) return usage
+    const tokens = num(c.tokens)
+    const percent = tokens !== null ? Math.min(100, Math.round((100 * tokens) / raw)) : c.percent
+    return { ...u, context: { ...c, window: raw, percent } } as T
+  } catch {
+    return usage
+  }
+}
+
 let plan: Plan = { week: null, five_hour: null, context: null }
 
 export function notePlan(usage: unknown): void {

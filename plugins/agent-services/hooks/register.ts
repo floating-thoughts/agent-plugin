@@ -12,7 +12,7 @@ import { engineStore, type KV } from './store'
 import { Svc, type HttpAnswer } from './svc'
 import { engineSleep, installTools, SESSION_FALLBACK, svcAuthLine, toolInput } from './tools'
 import { probeProcess, processRunner, updateCheck, type Gate } from './update'
-import { bandSetter, createWiring, engineChunks, installBand, notePlan, svcTransport, type Wiring } from './wiring'
+import { bandSetter, createWiring, engineChunks, installBand, notePlan, svcTransport, withRealWindow, type Wiring } from './wiring'
 import { canAskNow } from './choice'
 import { appendRow, denied, installEngines, mailGate, toolsStart, promptIn, cacheStep, cacheStepStart, cacheTurnEnd, rulesStart, spawnDenied, spawnGated, stopCheck, toolRun } from './engines'; import { budgetCheck, budgetSpawnCheck, budgetTurn } from './budget'; import { snapPromptStart, snapSessionEnd, snapSpawnStart, snapTurnEnd } from './snapshot'; import { spawnGate } from './subagents'; import { watchPrompt } from './watch'; import { spawnCap, spawnCutLine, spawnRun } from './spawn_run'; import { jobsClaim, jobsClaimScope } from './jobs_view'; import { handoverReceipts } from './evidence'; import { dispatchFacts } from './delegate'; import { resumeCompact, resumeSessionEnd } from './resume'
 import { mcpCheckStart, mcpPromptNote } from './mcp_check'
@@ -293,7 +293,7 @@ export const register: Register = (on) => {
 
   on('turn.complete', async ($, e: Ev, next) => {
     const done = await next(e); budgetTurn(e); void snapTurnEnd($, e, ready($)); void sealedTurnEnd($, e); await flowTurnEnd($, e, ready($)); await cacheTurnEnd($, e, ready($))
-    const u: Ev | null = await maybe(() => $.session.usage()); notePlan(u)
+    const u: Ev | null = withRealWindow(await maybe(() => $.session.usage({ breakdown: 'summary' }))); notePlan(u)
     const a = await send($, 'turn_end', e.agentId ?? null, {
       reason: e.reason ?? null,
       model: e.usage?.model ?? null,
