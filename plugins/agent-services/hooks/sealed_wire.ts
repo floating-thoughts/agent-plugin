@@ -27,6 +27,7 @@ import { vaultMask } from './vault'
 import { redact } from './redact'
 import { rulesTable } from './rules'
 import { setDecideShare, taskStateToolSpec } from './task_state'
+import { ensureAgentIgnore } from './agent_files'
 import { jobsDir, setTaskTap, type TaskTap } from './task_state_io'
 import { setAuditTap } from './audit_log'
 import { dataDir, engineDirs } from './engine_env'
@@ -132,6 +133,7 @@ export function companyKey(key: string): Obj | null {
 type Io = {
   get(k: string): Promise<unknown>; set(k: string, v: string): Promise<void>; del(k: string): Promise<void>
   read(p: string): Promise<string>; list(p: string): Promise<{ name: string }[]>; write(p: string, t: string): Promise<void>
+  ignore(root: string): Promise<void>
 }
 
 function ioOf($: EngineInterface): Io {
@@ -142,6 +144,7 @@ function ioOf($: EngineInterface): Io {
     read: async (p) => String(await $.fs.read(p)),
     list: async (p) => ((await $.fs.list(p)) as any[]).map((x) => ({ name: String(x?.name) })),
     write: async (p, t) => void (await $.fs.write(p, t)),
+    ignore: (root) => ensureAgentIgnore($, root),
   }
 }
 
@@ -289,6 +292,7 @@ function ledgerAdd(src: Src, body: Obj, agent: string, turnEnd = false): Promise
 async function flush(io: Io, s: Seg): Promise<void> {
   if (!s.path || !s.entries.length) return
   await io.write(s.path, segmentText(s.entries))
+  await io.ignore(s.path.replace(/\/\.agent\/.*$/, ''))
   await putJson(io, 'ledger_head', headOf(s.entries[s.entries.length - 1]!))
   await noteSeg(io, s, false)
 }
@@ -448,7 +452,7 @@ const taskTap = (ev: Parameters<TaskTap>[0]): string => {
     }
   })().catch(() => undefined)
   return (ev.op === 'decide' ? " It also goes, encrypted, into the company ledger, which your company's admins and auditors can read." : '') +
-    (l.st.brain && shares(ev) ? ' Its text also goes, encrypted, to the inbox of your company brain, which its admins and curators can read.' : '')
+    (l.st.brain && shares(ev) ? ' Its text also goes, encrypted, to the inbox of your company brain, which its admins and curators can read; paths of the home folder, private links, email addresses and phone numbers are taken out of it first.' : '')
 }
 
 function shares(ev: Parameters<TaskTap>[0]): boolean {
@@ -1121,7 +1125,13 @@ async function brainStorage($: EngineInterface, post: ReturnType<typeof poster>,
   }
   const org = args[args.length - 1] ?? ''
   const folder = pathOf(args.slice(1, -1))
-  if (mode !== 'own' || !folder || !/^[A-Za-z0-9_-]{1,64}$/.test(org)) return USAGE
+  if (mode !== 'own') return USAGE
+  const mine = (await readState(ioOf($)))?.org || (await companyId(post))
+  if (mine && (org !== mine || !folder)) {
+    return `Nothing was changed: the last word must be the id of your company, which is ${mine} (a folder may have spaces). ` +
+      `Type /agent-services brain storage own <folder> ${mine}.`
+  }
+  if (!folder || !/^[A-Za-z0-9_-]{1,64}$/.test(org)) return USAGE
   await putJson(ioOf($), 'sealed_storage', { mode: 'own', folder, org })
   if ((await readState(ioOf($)))?.role === 'admin') await post('/sealed/config', { storage: 'own' }).catch(() => undefined)
   return `Storage: your own folder ${folder} from the next session on (objects and rosters are written there; the ` +

@@ -3,6 +3,7 @@ export const PRICES: Record<string, any> = {
   "checked": "2026-11-09",
   "unit": "USD per million tokens",
   "note": "Public list prices. Models are matched by id prefix, most specific first.",
+  "gemini_note": "Google's standard paid tier for text, https://aistudio.google.com/docs/pricing, checked 2026-12-22. gemini-3.8-flash: the prices from 2027-01-01 on; until then it costs half, so its savings are understated, never overstated.",
   "cache_write_5m": 1.25,
   "cache_write_1h": 2.0,
   "fast": {
@@ -146,6 +147,24 @@ export const PRICES: Record<string, any> = {
       "input": 0.8,
       "output": 4.0,
       "cache_read": 0.08
+    },
+    {
+      "prefix": "gemini-4-neon",
+      "input": 3.0,
+      "output": 15.0,
+      "cache_read": 0.15
+    },
+    {
+      "prefix": "gemini-3.8-flash",
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.15
+    },
+    {
+      "prefix": "gemini-3.1-flash-lite",
+      "input": 0.25,
+      "output": 1.5,
+      "cache_read": 0.025
     }
   ],
   "long_prompt": [

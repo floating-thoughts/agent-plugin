@@ -561,7 +561,10 @@ export async function companyCommand(d: { svc: { call: Call }; store: KV; url: (
     if (!r.ok) return r.error === 'not_org_admin' ? NOT_ADMIN_TEXT : `The weekly company email was not changed (${r.error ?? 'failed'}). Try again later.`
     await forgetSummary(d.store)
     const on = isObj(r.body) && typeof r.body.on === 'boolean' ? r.body.on : want
-    return on
+    const s = on ? await d.svc.call('GET', '/org/summary') : null
+    return s?.ok && isObj(s.body) && !s.body.mail_to
+      ? 'The weekly company email is on, but no address is set yet, so nothing is sent: ask your agent-services contact to add one.'
+      : on
       ? 'The weekly company email will be sent again, every Monday.'
       : 'The weekly company email is stopped. Your company board still shows the figures.'
   }

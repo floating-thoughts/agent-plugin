@@ -18,7 +18,7 @@ import { localDay } from './counters'
 import { companyCommand, memberView, NOT_ADMIN_TEXT } from './boss'
 import { membersCommand } from './members'
 import { hasTrust, type TrustFile, unbalancedTrust, withoutTrust, withTrust } from './trust'
-import { approvedStored, approveMethods, importLine, lastChangeDiff, wentBack, LEVEL_KEY, type Level, levelOf, methodsAutoOn, methodsDiff,
+import { approvedStored, approveMethods, importLine, keptOld, lastChangeDiff, wentBack, LEVEL_KEY, type Level, levelOf, methodsAutoOn, methodsDiff,
   methodsNoted, methodsNotes, pendingUnseen, previewMethods, readLevel, revertMethods, seenDiff, setMethodsAuto,
   settlePending, syncMethodsNow } from './methods'
 import { AUTONOMY_LINE } from './autonomy'
@@ -555,7 +555,7 @@ export class Command {
         if (!(await orgAdmin(store).catch(() => false))) return NOT_ADMIN_TEXT
         return membersCommand({ svc, ask: this.d.ask ?? null, canAsk: () => this.canAsk(), byTool, validEmail }, rest)
       case 'check':
-        return this.d.engines ? this.d.engines('check', []) : this.usage
+        return this.d.engines ? this.d.engines('check', (await svc.authState()) === 'ok' ? [await this.gateLine()] : []) : this.usage
       case 'jobs':
         return this.d.jobs ? this.d.jobs(rest) : this.usage
       case 'inbox':
@@ -580,6 +580,11 @@ export class Command {
     return signedInLine(await svc.status())
   }
 
+  private async gateLine(): Promise<string> {
+    const svc = this.d.svc
+    return (typeof svc.gateText === 'function' ? svc.gateText() : gateNotice((await svc.status()).gate as any)) ?? ''
+  }
+
   private async status(): Promise<string> {
     const svc = this.d.svc
     const auth = await svc.authState(true)
@@ -599,7 +604,7 @@ export class Command {
       if (gate?.open) lines.push('Service: connected.')
       else if (gate?.reason === 'unknown') lines.push('Service: not checked yet in this session.')
       else if (gate?.reason !== 'offline') {
-        const n = typeof svc.gateText === 'function' ? svc.gateText() : gateNotice(gate)
+        const n = await this.gateLine()
         if (n) lines.push(n)
       }
       if (st.plan === 'guard') lines.push(PLAN_NOTICE)
@@ -1058,6 +1063,10 @@ export class Command {
       if (d === null && await wentBack()) {
         return 'Nothing is waiting for review: you went back to an earlier text ("methods revert"), and it stays in use ' +
           `although the service serves a newer one. The next change of the served text is ${await methodsAutoOn(this.d.store) ? 'taken automatically' : 'shown for review'} again.`
+      }
+      if (d === null && await keptOld()) {
+        return 'Nothing is waiting for review: the service serves a changed text, and you chose to keep the one you approved. ' +
+          'The next change of the served text is shown for review again.'
       }
       const last = d === null ? await lastChangeDiff(lineDiff) : null
       if (last !== null) {
@@ -1586,7 +1595,10 @@ export class Command {
   private async modelsTable(): Promise<string> {
     const local = `${await this.routingLine()}\n${this.pickLine()}`
     const table = await routingTable()
-    return table ? `${local}\n\n${table}` : `${local}\n\nThe routing table is not available right now (the service did not answer).`
+    if (table) return `${local}\n\n${table}`
+    const isOut = (await this.safe(() => this.d.svc.authState(), 'unknown')) === 'login'
+    return `${local}\n\n${isOut ? `The routing table comes from the service, for a signed-in account: sign in with ${COMMAND} login.`
+      : 'The routing table is not available right now (the service did not answer).'}`
   }
 
   private async explain(rest: string[]): Promise<string> {

@@ -109,7 +109,7 @@ export function engineGate(s: Pick<McpServer, 'name' | 'scope' | 'type'>, e: Eng
   const notRun = 'not run (not approved in Claude Code)'
   if (!e) return skip('not run (Claude Code did not report its state)', 'check it with /mcp')
   if (e.connected) return ok('connected (Claude Code reports it connected)')
-  if (e.reason === 'auth' || e.reason === 'failed') return null
+  if (e.reason === 'auth' || e.reason === 'failed' || e.reason === 'unknown') return null
   if (e.reason === 'disabled') return ok('turned off in this session')
   if (e.reason === 'unapproved') return skip(`${notRun}: this project server is not approved yet`, 'approve it with /mcp, then run the check again')
   if (e.reason === 'policy') return skip(`${notRun}: an organization MCP policy blocks it`, 'ask the administrator of that policy')
@@ -363,7 +363,7 @@ export async function probeServer(io: McpIo, s: McpServer, engine: EngineState =
       else {
         const w = await io.run(io.windows ? ['where.exe', s.command] : ['/bin/sh', '-c', 'command -v "$1"', 'sh', s.command],
           { timeoutMs: MCP_TIMEOUTS.stdio, ...(io.root ? { cwd: io.root } : {}) })
-        p.found = w.exitCode === 0
+        p.found = w.exitCode === 0 || w.timedOut === true
         whereOut = String(w.stdout ?? '')
       }
       if (p.found) {

@@ -81,9 +81,14 @@ export function overrideResetForTest(): void {
   lastTrigger = null
 }
 
+export function unquoted(text: string): string {
+  return text.replace(/```[^]*?(?:```|$(?![^]))/g, ' \u2026 ').replace(/^[ \t]*>.*/gm, ' \u2026 ')
+    .replace(/`[^`]*`|"[^"]*"|\u201c[^\u201d]*\u201d|\u300c[^\u300d]*\u300d|\u300e[^\u300f]*\u300f|\u00ab[^\u00bb]*\u00bb|(?<!\w)'[^'\n]*'(?!\w)/g, ' \u2026 ')
+}
+
 export function overrideMatch(text: unknown): boolean {
   if (typeof text !== 'string' || !text || text.length > 20000) return false
-  const t = text.replace(/[\u2018\u2019]/g, "'")
+  const t = unquoted(text.replace(/[\u2018\u2019]/g, "'"))
   const neg = "(?<!\\b(?:don'?t|do\\s+not|never|not|no|cannot|can'?t|won'?t|shouldn'?t|mustn'?t)\\b(?:\\s+[^\\s,.;:!?]+){0,2}\\s+)"
   if (new RegExp(`${neg}\\boverride\\s+(?:the\\s+|this\\s+)?(?:plugin|agent[- ]?services)\\b`, 'i').test(t)) return true
   const target = "(?:agent[- ]?services(?:\\s+plugin)?|(?:the\\s+|this\\s+|that\\s+|your\\s+)?plugin)"

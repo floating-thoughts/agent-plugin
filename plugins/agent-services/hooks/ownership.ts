@@ -573,8 +573,8 @@ const CODEX_NAMES: Readonly<Record<string, readonly string[]>> = {
   Agent: ['spawn_agent'], SendMessage: ['followup_task', 'send_input'], TaskStop: ['interrupt_agent', 'close_agent'],
 }
 
-export function noToolsHit(rules: readonly NoTool[], tool: string, input: Obj): string | null {
-  const names = [tool, ...(CODEX_NAMES[tool] ?? []), ...(tool.startsWith('mcp__') ? [tool.replace(/-/g, '_')] : [])]
+export function noToolsHit(rules: readonly NoTool[], tool: string, input: Obj, called = tool): string | null {
+  const names = [tool, called, ...(CODEX_NAMES[tool] ?? []), ...(tool.startsWith('mcp__') ? [tool.replace(/-/g, '_')] : [])]
   for (const r of rules) {
     if (!names.some((n) => noToolsMatch(r.tool, n))) continue
     if (r.arg === null) return r.tool
@@ -583,12 +583,12 @@ export function noToolsHit(rules: readonly NoTool[], tool: string, input: Obj): 
   return null
 }
 
-export function noToolsDeny(e: Obj): string | null {
+export function noToolsDeny(e: Obj, called?: string): string | null {
   try {
     if (!isObj(e) || typeof e.agentId !== 'string' || typeof e.tool !== 'string' || !cfg()) return null
     const rules = noToolsHeld.get(e.agentId)
     if (!rules?.length) return null
-    const hit = noToolsHit(rules, e.tool, toolInput(e))
+    const hit = noToolsHit(rules, e.tool, toolInput(e), called)
     return hit === null ? null : relText('brief_check.text.no_tools', { tool: hit }) ?? null
   } catch {
     return null

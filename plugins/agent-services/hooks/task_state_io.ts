@@ -489,9 +489,16 @@ export async function taskStateNote($: EngineInterface, opts: { since?: string |
 }
 
 
-export async function writeChecked(
-  $: EngineInterface, path: string, change: (old: string | null) => FileEdit, opts: { append?: boolean } = {},
-): Promise<{ answer: string; wrote: boolean; ok: boolean }> {
+const writing = new Map<string, Promise<unknown>>()
+
+export function writeChecked($: EngineInterface, path: string, change: (old: string | null) => FileEdit, opts: { append?: boolean } = {}): Promise<Written> {
+  const mine = (writing.get(path) ?? Promise.resolve()).then(() => writeNow($, path, change, opts))
+  writing.set(path, mine)
+  return mine
+}
+
+type Written = { answer: string; wrote: boolean; ok: boolean }
+async function writeNow($: EngineInterface, path: string, change: (old: string | null) => FileEdit, opts: { append?: boolean }): Promise<Written> {
   const name = path.split('/').pop()
   try {
     for (let attempt = 0; attempt < 4; attempt++) {

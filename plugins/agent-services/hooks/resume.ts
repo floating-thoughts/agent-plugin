@@ -1,9 +1,11 @@
 import type { EngineInterface } from 'claude-code'
 import { ensureAgentIgnore } from './agent_files'
 import { sha256Hex, utf8 } from './e2e'
-import { fitLines, getJob, jobOpen, listJobs, setJobStatus, upsertJob, type Job } from './jobs'
+import { fitLines, getJob, jobOpen, listJobs, setJobStatus, STOPPED_LAST, upsertJob, type Job } from './jobs'
+import { readPlan } from './plan_file'
 import { redact } from './redact'
 import { relNum, relText } from './reliability'
+import { stepDone } from './subagents'
 import { NOTE_PREFIX } from './review'
 import { loadTaskState, projectWriteDir } from './task_state_io'
 import type { TaskState } from './task_state'
@@ -78,12 +80,14 @@ export function briefHash(project: unknown, description: unknown, prompt: unknow
   return sha256Hex(utf8(`${dir}\u0000${String(description ?? '')}\u0000${String(prompt ?? '')}`)).slice(0, 16)
 }
 
+const cutOff = (j: Job): boolean => j.status === 'running' || j.status === 'cancelled' && j.note === STOPPED_LAST
+
 export function goneJobs(jobs: readonly Job[], c: {
   session: string; now: number; loadedAt: number; live: Live; resumed: boolean; liveAgents: readonly string[]
 }): Job[] {
   const goneMs = N('RESUME_GONE_MS')
   return jobs.filter((j) => {
-    if (j.status !== 'running') return false
+    if (!cutOff(j)) return false
     const ended = c.live.ended[j.session]
     if (j.session && typeof ended === 'number' && ended >= Number(j.started_at)) return true
     if (j.session && j.session === c.session) {
@@ -123,6 +127,12 @@ function handoverWork(jobs: readonly Job[], state: TaskState | null) {
   }
 }
 
+async function unproven($: EngineInterface): Promise<string> {
+  const steps = JSON.parse((await readPlan($, []))?.text ?? '{}').steps ?? []
+  const ids = steps.filter((s: Obj) => stepDone(s, false) && !stepDone(s)).map((s: Obj) => s.id)
+  return ids.length ? `; ticked [x] but still open: ${ids.slice(0, 10).join(', ')}${ids.length > 10 ? ` and ${ids.length - 10} more` : ''}, because their lines do not end in \`(evidence: <proof>)\`` : ''
+}
+
 function handoverCounts(jobs: number, tasks: number, questions: number, files: number): string {
   const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
   return `${plural(jobs, 'open job', 'open jobs')}, ${plural(tasks, 'open task', 'open tasks')}, ` +
@@ -131,7 +141,7 @@ function handoverCounts(jobs: number, tasks: number, questions: number, files: n
 
 export function handoverText(i: {
   at: number; why: string; dir: string; jobs: readonly Job[]; state: TaskState | null; files: readonly string[]
-  receipts?: readonly Receipt[]; next: string | null
+  receipts?: readonly Receipt[]; next: string | null; unproven?: string
 }): string {
   const filesMax = N('HANDOVER_FILES_MAX') ?? 0
   const rowsMax = N('HANDOVER_ROWS_MAX') ?? 0
@@ -164,7 +174,7 @@ export function handoverText(i: {
   section('Open tasks', tasks.slice(0, rowsMax).map((t) =>
     `${oneLine(t.id, 40)} (${t.status}): ${oneLine(t.title, 120)}${t.next ? `; next: ${oneLine(t.next, 200)}` : ''}`),
   tasks.length - rowsMax)
-  if (steps) section('Open plan steps', [`${steps} of ${i.state!.steps!.total} in agent-state.md${i.state!.steps!.ready.length ? `; ready: ${i.state!.steps!.ready.map((s) => oneLine(s, 40)).join(', ')}` : ''}`])
+  if (steps) section('Open plan steps', [`${steps} of ${i.state!.steps!.total} in agent-state.md${i.state!.steps!.ready.length ? `; ready: ${i.state!.steps!.ready.map((s) => oneLine(s, 40)).join(', ')}` : ''}${i.unproven ?? ''}`])
   if (questions.length) section('Questions waiting for the user', [`${questions.slice(0, rowsMax).map((q) => oneLine(q.id, 40)).join(', ')} (the text is in .agent/pending.md)`])
   section('Open placeholders', holders.slice(0, rowsMax).map((p) =>
     `${oneLine(p.id, 40)}: ${p.files.slice(0, 5).map((f) => `${oneLine(f.path, 200)}:${f.line}`).join(', ')}`))
@@ -218,14 +228,14 @@ export async function resumeStart($: EngineInterface, rt?: Ready): Promise<void>
     const resumed = typeof before !== 'number' || now - before >= reload
     await writeBeat($, session, now)
     const jobs = await listJobs($)
-    if (!jobs.some((j) => j.status === 'running')) return
+    if (!jobs.some(cutOff)) return
     let listed: string[] = []
     try {
       const agents = await $.agent.list()
       listed = (Array.isArray(agents) ? agents : []).filter((a: Obj) => /pending|running|waiting/i.test(String(a?.status ?? ''))).map((a: Obj) => String(a?.id ?? ''))
     } catch {}
     for (const j of goneJobs(jobs, { session, now, loadedAt, live, resumed, liveAgents: listed })) {
-      await setJobStatus($, j.id, 'stalled', RESUME_GONE_NOTE)
+      await setJobStatus($, j.id, j.status === 'running' ? 'stalled' : j.status, RESUME_GONE_NOTE)
       if (!interrupted.includes(j.id)) interrupted.push(j.id)
     }
   } catch {}
@@ -310,7 +320,7 @@ export async function writeHandover($: EngineInterface, why: string, receipts: r
     } catch {}
     const path = `${slashed(dir)}/${HANDOVER_FILE}`
     if (handoverEmpty(jobs, state, changed, receipts, nextStep) && !(await $.fs.exists(path).catch(() => false))) return false
-    const text = handoverText({ at: await nowOf($), why, dir, jobs, state, files: changed, receipts, next: nextStep })
+    const text = handoverText({ at: await nowOf($), why, dir, jobs, state, files: changed, receipts, next: nextStep, unproven: await unproven($).catch(() => '') })
     await ensureAgentIgnore($, slashed(dir))
     await $.fs.write(path, text)
     return true
@@ -344,7 +354,8 @@ export async function handoverNote($: EngineInterface, first: boolean): Promise<
     const dir = await projectWriteDir($)
     const lines: string[] = []
     const jobs = await listJobs($)
-    const cutAll = jobs.filter((j) => j.status === 'stalled' && (interrupted.includes(j.id) || j.note === RESUME_GONE_NOTE))
+    const cutAll = jobs.filter((j) => j.status === 'stalled' && (interrupted.includes(j.id) || j.note === RESUME_GONE_NOTE) ||
+      j.status === 'cancelled' && j.note === RESUME_GONE_NOTE && interrupted.includes(j.id))
       .sort((a, b) => Number(b.last_activity_at) - Number(a.last_activity_at))
     const cut = cutAll.slice(0, 10)
     const cutHead = T('note_interrupted')
@@ -366,7 +377,8 @@ export async function handoverNote($: EngineInterface, first: boolean): Promise<
       const { open, tasks, steps, questions } = handoverWork(jobs, state)
       const files = Math.min(head.files, N('HANDOVER_FILES_MAX') ?? 0)
       counts = handoverCounts(open.length, tasks.length + steps, questions.length, files)
-      pointer = T('note_handover', { ago: ago(now, head.at), file: HANDOVER_FILE, counts })
+      const lacks = await unproven($).catch(() => '')
+      pointer = T('note_handover', { ago: ago(now, head.at), file: HANDOVER_FILE, counts: counts + lacks })
     }
     if (pointer !== undefined) lines.unshift(pointer)
     if (!lines.length) return null

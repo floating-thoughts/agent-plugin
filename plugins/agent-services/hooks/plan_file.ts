@@ -26,18 +26,30 @@ export function underLabel(): (line: string, heading: boolean) => boolean {
   }
 }
 
+export function headingKinds(lines: readonly string[]): (level: number, title: string) => 'goal' | 'plan' | null {
+  const lower = lines.flatMap((l) => /^\s{0,3}#{2,3}\s+(goals?|plan|steps)\b/i.exec(l)?.[1]?.toLowerCase() ?? [])
+  const has = { goal: lower.some((w) => w.startsWith('goal')), plan: lower.some((w) => !w.startsWith('goal')) }
+  return (level, title) => {
+    const m = level > 3 ? null : /^(goals?|plan|steps)\b(.*)$/i.exec(title.trim())
+    const kind = !m ? null : /^goal/i.test(m[1]!) ? 'goal' : 'plan'
+    return kind && level === 1 && (has[kind] || !/^[\s:#]*$/.test(m![2]!)) ? null : kind
+  }
+}
+
 export function planSteps(text: string | null): PlanStep[] {
   if (typeof text !== 'string') return []
   const out: PlanStep[] = []
   const seen = new Set<string>()
   let inPlan = false
   const named = underLabel()
-  for (const line of text.slice(0, 256 * 1024).split(/\r?\n/)) {
+  const lines = text.slice(0, 256 * 1024).split(/\r?\n/)
+  const kindOf = headingKinds(lines)
+  for (const line of lines) {
     if (line.length > 500) continue
     const h = /^\s{0,3}(#{1,6})\s+(.*)$/.exec(line)
     const byName = named(line, !!h && h[1]!.length <= 3)
     if (h) {
-      if (h[1]!.length <= 3) inPlan = h[1]!.length > 1 && /^(?:plan|steps)\b/i.test(h[2]!.trim())
+      if (h[1]!.length <= 3) inPlan = kindOf(h[1]!.length, h[2]!) === 'plan'
       continue
     }
     if (!inPlan && !byName) continue

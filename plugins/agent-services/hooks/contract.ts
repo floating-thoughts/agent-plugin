@@ -5,7 +5,7 @@ export type ToolSpec = {
   input_schema: Record<string, unknown>
 }
 
-export const CONTRACT_SHA256 = "7b92f0a27b3dca0ba3d57866ea2b8e07daf56001aed9c3d137fb120d6498f19b"
+export const CONTRACT_SHA256 = "522843344b90a2d598a70ec97aadd23456c53f3f62dbf7f0815435166687dcd0"
 
 export const API = "svc/1" as const
 export const PREFIX = "/svc/v1" as const
@@ -56,8 +56,8 @@ export const CONTRACT = {
 "SessionTag":{"type":"string","pattern":"^[a-z]{2,8}-[0-9a-f]{16,32}$","maxLength":41},
 "Version":{"type":"string","pattern":"^\\d+\\.\\d+\\.\\d+([-+][0-9A-Za-z.-]+)?$","maxLength":40},
 "ServedRole":{"enum":["control","auto","plugin"]},
-"DeviceServedRole":{"enum":["control","auto","plugin","codex"]},
-"RouterModel":{"anyOf":[{"enum":["haiku","opus","sonnet","fable"]},{"type":"string","pattern":"^gpt-[0-9][a-z0-9.-]*$","maxLength":64}]},
+"DeviceServedRole":{"enum":["control","auto","plugin","codex","antigravity","opencode"]},
+"RouterModel":{"anyOf":[{"enum":["haiku","opus","sonnet","fable"]},{"type":"string","pattern":"^gpt-[0-9][a-z0-9.-]*$","maxLength":64},{"enum":["inherit","flash_lite","flash","pro"]},{"type":"string","pattern":"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.:@/~+\\[\\]-]+$","maxLength":128}]},
 "ServedPhase":{"enum":["plan","implement","test","review","deliver","checkpoint"]},
 "ServedEvent":{"enum":["resume","module_start","ui","index_request","delivery"]},
 "OrgSummary":{
@@ -239,7 +239,7 @@ export const CONTRACT = {
 {
 "method":"POST",
 "path":"/incidents",
-"request":{"type":"object","properties":{"session_ref":{"$ref":"#/definitions/SessionRef"},"harness":{"enum":["claude-code","opencode","codex","other"]},"harness_version":{"type":"string","pattern":"^[0-9A-Za-z.+-]+$","maxLength":40},"model":{"type":"string","pattern":"^[0-9A-Za-z.:/_-]+$","maxLength":80},"tool":{"type":"string","pattern":"^[A-Za-z0-9_.:-]+$","maxLength":80},"error_class":{"type":"string","pattern":"^[A-Za-z0-9_.:-]+$","maxLength":80},"error_template":{"type":"string","minLength":1,"maxLength":300},"error_sha256":{"$ref":"#/definitions/Sha256"},"file_ext":{"anyOf":[{"type":"string","pattern":"^\\.[A-Za-z0-9]{1,10}$","maxLength":11},{"type":"null"}]},"outcome":{"enum":["fixed","retried","failed"]}},"required":["session_ref","harness","harness_version","model","tool","error_class","error_template","error_sha256","file_ext","outcome"],"additionalProperties":false},
+"request":{"type":"object","properties":{"session_ref":{"$ref":"#/definitions/SessionRef"},"harness":{"enum":["claude-code","opencode","codex","antigravity","other"]},"harness_version":{"type":"string","pattern":"^[0-9A-Za-z.+-]+$","maxLength":40},"model":{"type":"string","pattern":"^[0-9A-Za-z.:/_-]+$","maxLength":80},"tool":{"type":"string","pattern":"^[A-Za-z0-9_.:-]+$","maxLength":80},"error_class":{"type":"string","pattern":"^[A-Za-z0-9_.:-]+$","maxLength":80},"error_template":{"type":"string","minLength":1,"maxLength":300},"error_sha256":{"$ref":"#/definitions/Sha256"},"file_ext":{"anyOf":[{"type":"string","pattern":"^\\.[A-Za-z0-9]{1,10}$","maxLength":11},{"type":"null"}]},"outcome":{"enum":["fixed","retried","failed"]}},"required":["session_ref","harness","harness_version","model","tool","error_class","error_template","error_sha256","file_ext","outcome"],"additionalProperties":false},
 "responses":{"200":{"type":"object","properties":{"received":{"const":true}},"required":["received"],"additionalProperties":false}},
 "x-inventory":{"service":"incidents"}
 },
@@ -253,7 +253,7 @@ export const CONTRACT = {
 "client_version":{"$ref":"#/definitions/Version"},
 "by_model":{"type":"array","maxItems":50,"items":{"type":"object","properties":{"model":{"type":"string","pattern":"^[0-9A-Za-z.:/_-]+$","maxLength":80},"input_tokens":{"type":"integer","minimum":0,"maximum":1000000000000},"output_tokens":{"type":"integer","minimum":0,"maximum":1000000000000},"cache_read_tokens":{"type":"integer","minimum":0,"maximum":1000000000000},"cache_write_tokens":{"type":"integer","minimum":0,"maximum":1000000000000},"api_usd":{"type":"number","minimum":0,"maximum":1000000}},"required":["model","input_tokens","output_tokens","cache_read_tokens","cache_write_tokens","api_usd"],"additionalProperties":false}},
 "by_task":{"type":"array","maxItems":500,"items":{"type":"object","properties":{"task_type":{"type":"string","maxLength":20},"model":{"type":"string","pattern":"^[0-9A-Za-z.:/_-]+$","maxLength":80},"project_hash":{"type":"string","pattern":"^[0-9a-f]{16}$","maxLength":16},"count":{"type":"integer","minimum":0,"maximum":1000000},"success":{"anyOf":[{"type":"integer","minimum":0,"maximum":1000000},{"type":"null"}]},"fail":{"anyOf":[{"type":"integer","minimum":0,"maximum":1000000},{"type":"null"}]},"retry":{"anyOf":[{"type":"integer","minimum":0,"maximum":1000000},{"type":"null"}]},"median_seconds":{"anyOf":[{"type":"number","minimum":0,"maximum":86400},{"type":"null"}]}},"required":["task_type","model","project_hash","count","success","fail","retry","median_seconds"],"additionalProperties":false}},
-"sessions":{"type":"array","maxItems":20,"items":{"type":"object","properties":{"kind":{"$ref":"#/definitions/SessionKind"},"harness":{"enum":["claude-code","codex","other"]},"count":{"type":"integer","minimum":0,"maximum":1000000}},"required":["kind","harness","count"],"additionalProperties":false}},
+"sessions":{"type":"array","maxItems":20,"items":{"type":"object","properties":{"kind":{"$ref":"#/definitions/SessionKind"},"harness":{"enum":["claude-code","opencode","codex","antigravity","other"]},"count":{"type":"integer","minimum":0,"maximum":1000000}},"required":["kind","harness","count"],"additionalProperties":false}},
 "savings":{
 "type":"object",
 "properties":{
@@ -312,7 +312,7 @@ export const CONTRACT = {
 "subagent_type":{"type":"string","pattern":"^[A-Za-z0-9 _.:-]+$","minLength":1,"maxLength":64},
 "requested_model":{"anyOf":[{"type":"string","pattern":"^[A-Za-z0-9.\\[\\]_:-]+$","maxLength":64},{"type":"null"}]},
 "requested_effort":{"anyOf":[{"enum":["low","medium","high","xhigh","max"]},{"type":"null"}]},
-"harness":{"enum":["claude-code","opencode","codex","other"]},
+"harness":{"enum":["claude-code","opencode","codex","antigravity","other"]},
 "desc_len":{"type":"integer","minimum":0,"maximum":100000},
 "dispatch_no":{"type":"integer","minimum":0,"maximum":1000000},
 "project_hash":{"anyOf":[{"type":"string","pattern":"^[0-9a-f]{16}$","maxLength":16},{"type":"null"}]},
@@ -325,6 +325,7 @@ export const CONTRACT = {
 "allowed":{"type":"object","properties":{"models":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"$ref":"#/definitions/RouterModel"}},"efforts":{"type":"array","minItems":1,"maxItems":5,"uniqueItems":true,"items":{"enum":["low","medium","high","xhigh","max"]}},"top":{"type":"object","properties":{"model":{"$ref":"#/definitions/RouterModel"},"effort":{"enum":["low","medium","high","xhigh","max"]}},"required":["model","effort"],"additionalProperties":false}},"required":["models","efforts"],"additionalProperties":false},
 "explain":{"type":"boolean"},
 "user_pick":{"type":"object","properties":{"model":{"$ref":"#/definitions/RouterModel"},"effort":{"enum":["low","medium","high","xhigh","max"]},"words":{"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"string","pattern":"^[a-z-]{1,32}$","maxLength":32}}},"additionalProperties":false},
+"available_models":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","pattern":"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.:@/~+\\[\\]-]+$","maxLength":128}},
 "want_table":{"type":"boolean"},
 "scope":{"type":"object","properties":{"kind":{"enum":["code","oneoff_fix","ops_content","script","other"]},"in_git":{"type":"boolean"},"requirements_clear":{"type":"boolean"},"testable":{"type":"boolean"},"files_expected":{"type":"integer","minimum":0,"maximum":100000},"sessions_expected":{"type":"integer","minimum":0,"maximum":1000},"modules_expected":{"type":"integer","minimum":0,"maximum":1000},"unfamiliar_codebase":{"type":"boolean"}},"additionalProperties":false}
 },

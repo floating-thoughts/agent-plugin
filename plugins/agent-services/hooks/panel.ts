@@ -97,6 +97,7 @@ export async function refreshUsage(
   const raw = await safeGet(kv, USAGE_DAYS_KEY)
   const held: Obj = isObj(raw) ? raw : {}
   const days: Record<string, UsageDay> = isObj(held.days) ? held.days : {}
+  if (!Object.keys(days).length) everyMs = Math.min(everyMs, 60_000)
   if ((num(held.at) !== null && nowMs - held.at < everyMs) || (num(held.lock) ?? 0) > nowMs) return isObj(held.days) ? days : null
   try {
     await safeSet(kv, USAGE_DAYS_KEY, { ...held, lock: nowMs + 30 * 60 * 1000 })

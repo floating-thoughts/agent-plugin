@@ -26,9 +26,11 @@ function costAt(model: string, c: Counts, prompt: number, prices: Prices): numbe
   return (c.input * p.input + c.output * p.output + c.cacheRead * p.cacheRead + c.cacheWrite5m * p.cacheWrite5m + c.cacheWrite1h * p.cacheWrite1h) / 1e6
 }
 
+const isGemini = (model: string): boolean => bare(model).startsWith('gemini-')
 const sameMaker = (a: string, b: string, prices: Prices): boolean => isGpt(a, prices) === isGpt(b, prices)
 
 function baselineCost(model: string, c: Counts, prompt: number, main: string | null, prices: Prices): number | null {
+  if (isGemini(model)) return main ? costAt(main, c, prompt, prices) : null
   const top = topId(model, prices)
   const base = top ? costAt(top, c, prompt, prices) : null
   if (base === null) return null
@@ -86,7 +88,7 @@ export function runSaving(entries: Iterable<Pick<Entry, 'model' | 'counts'>>, ma
   usd -= overheadUsd(used, overhead, prices)
   const top = topId(used, prices)
   const mainCheaper = main && top && sameMaker(used, main, prices) && (priceOf(main, 0, prices)?.input ?? Infinity) < (priceOf(top, 0, prices)?.input ?? Infinity)
-  return { used: family(used), baseline: family(mainCheaper ? main! : top ?? 'opus'), usd }
+  return { used: family(used), baseline: family(mainCheaper || isGemini(used) ? main! : top ?? 'opus'), usd }
 }
 
 
@@ -154,7 +156,7 @@ export function savingsSummary(body: unknown, harness = 'claude-code'): Row {
     out.notes = [`Sessions not recorded on ${gaps.slice(-6).join(', ')}${gaps.length > 6 ? ` and ${gaps.length - 6} more days` : ''} ` +
       'despite agent time: the record counts Claude Code sessions only, and older plugin releases left main transcripts over 4 MiB out.']
   }
-  out.full_view = 'Full history: savings with detail "full" (large), or the private savings page (link: /agent-services).'
+  out.full_view = `Full history: savings with detail "full" (large)${harness === 'claude-code' ? ', or the private savings page (link: /agent-services)' : ''}.`
   return out
 }
 

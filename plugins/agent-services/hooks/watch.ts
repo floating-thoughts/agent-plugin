@@ -304,7 +304,10 @@ export async function watchStop($: EngineInterface, e: Obj, next: (e: Obj) => Pr
   const listed = (Array.isArray(e.background_tasks) ? e.background_tasks : []).filter(
     (x: Obj) => x?.type !== 'subagent' && /running|pending/i.test(String(x?.status ?? '')))
   const known = new Map(tasks.map((x) => [x.id, x]))
-  tasks = listed.map((x: Obj) => known.get(x.id) ?? { id: String(x.id), description: x.description || x.command || x.type, startedAt: autoTasks.find((y) => y.id === x.id)?.startedAt ?? at })
+  tasks = listed.map((x: Obj) => {
+    const seen = autoTasks.find((y) => y.id === x.id)
+    return known.get(x.id) ?? { id: String(x.id), description: x.description || seen?.description || x.command || x.type, startedAt: seen?.startedAt ?? at }
+  })
   listedAt = at
   if (tasks.length) ensureTick($, t)
   const done = await next(e)

@@ -464,7 +464,7 @@ export function spawnLine(a: { action?: unknown; set?: { model?: unknown; effort
   const model = a?.action === 'rewrite' && typeof a.set?.model === 'string' && a.set.model ? a.set.model : null
   if (!model) return notice
   const effort = typeof a?.set?.effort === 'string' && a.set.effort ? ` at ${a.set.effort} effort` : ''
-  const line = `agent-services: this subagent runs on ${model}${effort}, set by agent-services routing.`
+  const line = `agent-services: this subagent runs on ${model === 'inherit' ? 'the main conversation\'s model' : model}${effort}, set by agent-services routing.`
   return notice && notice !== receiptText('route') ? `${line}\n${notice}` : line
 }
 

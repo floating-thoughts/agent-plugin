@@ -45,12 +45,24 @@ export function isWriterType(subagentType: unknown): boolean {
   return !(typeof subagentType === 'string' && READ_ONLY_TYPES.includes(subagentType))
 }
 
+function ownsInPlan(text: string): boolean {
+  if (/;[ \t]*owns[ \t]*:[ \t]*[^\s;]/i.test(text)) return true
+  let column = -1
+  for (const line of text.split('\n')) {
+    const cells = line.trim().replace(/^\|/, '').split('|').map((c) => c.trim())
+    if (cells.length < 3) column = -1
+    else if (column < 0) column = cells.findIndex((c) => /^owns\b/i.test(c))
+    else if (/[^\s:-]/.test(cells[column] ?? '')) return true
+  }
+  return false
+}
+
 export function missingParts(text: unknown, writer = true): BriefPart[] {
   if (scanMax() === undefined) return []
   const t = head(text)
   if (encrypted(t)) return []
   const needed: readonly BriefPart[] = writer ? BRIEF_PARTS : ['goal', 'handback']
-  return needed.filter((p) => !PART_RX[p].some((r) => r.test(t)))
+  return needed.filter((p) => !PART_RX[p].some((r) => r.test(t)) && !(p === 'files' && ownsInPlan(t)))
 }
 
 export function editTaskWord(description: unknown): boolean {

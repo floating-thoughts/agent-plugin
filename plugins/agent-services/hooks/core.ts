@@ -21,7 +21,7 @@ import { companyIndex, companyKey } from './sealed_wire'
 
 export { normpath, normPath } from './paths'
 
-export const HARNESSES = ['claude-code', 'opencode', 'codex', 'cursor', 'gemini', 'other']
+export const HARNESSES = ['claude-code', 'opencode', 'codex', 'antigravity', 'cursor', 'gemini', 'other']
 export const KINDS = ['session_start', 'dispatch', 'dispatched', 'step', 'step_end', 'pre_tool', 'post_tool', 'turn_end',
   'prompt', 'compaction', 'clear', 'session_end', 'dashboard_published', 'dashboard_denied']
 export const INJECT_POINTS = ['prompt', 'pre_tool', 'post_tool']
@@ -501,6 +501,7 @@ export class Core {
     const kind = event.kind as string
     const sid = event.session as string
     if (kind === 'session_start') {
+      this.lastSession = sid
       const io = event.inject_on
       this.sessionsMap.set(sid, new Session(event.harness as string, (event.cwd as string | null) ?? null,
         (event.transcript as string | undefined) ?? null, nil(io) ? null : (io as string[]), this.now()))

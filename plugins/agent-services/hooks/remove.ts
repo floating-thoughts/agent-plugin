@@ -4,7 +4,7 @@ export const UNINSTALL_COMMAND = 'claude plugin uninstall agent-services@agent-p
 export const REMOVE_MAX_FILES = 5000
 export const REMOVE_MAX_DEPTH = 6
 
-const TOOL_DIRS = ['codex']
+const TOOL_DIRS = ['codex', 'antigravity', 'opencode']
 const SHARED = ['backups', 'services/device.json']
 
 export type RemoveFs = {

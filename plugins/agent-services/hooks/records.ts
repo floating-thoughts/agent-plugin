@@ -8,6 +8,11 @@ import { scrub } from './redact'
 export type RouteFlags = { main_model?: unknown; user_asked_review?: unknown; user_asked_override?: unknown; scope?: unknown; want_table?: unknown;
   plan_done?: unknown; prior_failures?: unknown }
 
+let availableModels: () => Promise<string[]> = async () => []
+export function setAvailableModels(ask: () => Promise<string[]>): void {
+  availableModels = ask
+}
+
 export const KNOWN_HEADS: ReadonlySet<string> = new Set([
   'python', 'node', 'deno', 'bun', 'npm', 'npx', 'pnpm', 'yarn', 'pytest', 'pip', 'pip3', 'uv', 'uvx', 'poetry',
   'cargo', 'rustc', 'go', 'gradle', 'gradlew', 'mvn', 'java', 'javac', 'dotnet', 'msbuild', 'make', 'cmake',
@@ -30,7 +35,7 @@ const MODEL_RX = /^[A-Za-z0-9.[\]_:-]+$/
 const SUBTYPE_RX = /^[A-Za-z0-9 _.:-]+$/
 const CAP = 1000000
 const DUR_CAP = 604800
-const HARNESSES = ['claude-code', 'opencode', 'codex', 'other']
+const HARNESSES = ['claude-code', 'opencode', 'codex', 'antigravity', 'other']
 const PY_SPACE = /[\t\n\v\f\r \x1c-\x1f\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/
 
 const enc = new TextEncoder()
@@ -229,6 +234,8 @@ export class Records {
     if (allowed) body.allowed = allowed
     const sc = flags.scope
     if (sc && typeof sc === 'object' && !Array.isArray(sc) && Object.keys(sc).length) body.scope = { ...sc }
+    const models = await availableModels().catch(() => [])
+    if (models.length) body.available_models = models.slice(0, 200)
     body.explain = true
     const pick = userPickOf(sessionPick())
     if (pick) body.user_pick = pick
@@ -287,6 +294,8 @@ export class Records {
         delete body.want_table
         delete body.plan_done
         delete body.prior_failures
+        delete body.available_models
+        if (body.harness === 'antigravity') body.harness = 'other'
         errors.length = 0
         ans = await this.post('/router/decide', body, 'router', deadlineMs, errors)
       }
