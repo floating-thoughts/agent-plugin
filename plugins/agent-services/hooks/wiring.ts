@@ -19,7 +19,7 @@ import { accountOf, accountSwitched, readEntry, recordConsent, recordState, uplo
 import { boardLines, heldPlan, panelLines, panelOf, refreshUsage, USAGE_DAYS_KEY, type Panel } from './panel'
 import { linesOf, Scanner, unpricedNote } from './transcripts'
 import { refreshToolDays, type ProcessRun } from './usage_tool'
-export { notePlan } from './panel'
+export { notePlan, withRealWindow } from './panel'
 import { BossBoard } from './boss'
 import { daySaving, overheadTokens } from './local_savings'
 import { MAIN_BOARD, type Board } from './dashboard'
