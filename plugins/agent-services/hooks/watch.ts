@@ -36,6 +36,7 @@ let tasks: Task[] = []
 let shellAsked: Record<string, number> = {}
 let shellOwner: Record<string, string> = {}
 let autoTasks: AutoTask[] = []
+let longAsked: Record<string, true> = {}
 let walled: Record<string, Wall> = {}
 let alertsGiven: string[] = []
 let ticking = false
@@ -162,6 +163,19 @@ export async function watchBash($: EngineInterface, e: Obj, next: (e: Obj) => Pr
   if (!t) return withHwHint(e, await next(e))
   const startedAt = await $.clock.now()
   const auto = e.run_in_background !== true ? autoBackgroundMs({ tool: String(e.tool), text: callText(e) }, startedAt) : null
+  const text = t.auto_background?.long_timeout
+  if (auto !== null && typeof e.timeout === 'number' && Number.isFinite(e.timeout) && e.timeout > auto
+    && typeof text === 'string' && text !== '') {
+    const key = `${e.agentId ?? ''}\n${String(e.tool)}\n${typeof e.command === 'string' ? e.command : ''}`
+    if (!longAsked[key]) {
+      longAsked[key] = true
+      return { deny: `${NOTE_PREFIX}: ${fill(text, {
+        tool: String(e.tool),
+        minutes: Math.max(1, Math.round(e.timeout / 60_000)),
+        seconds: Math.round(auto / 1000),
+      })}` }
+    }
+  }
   const ran = await next(e)
   try {
     if (!ran || ran.deny !== undefined) return ran
@@ -488,6 +502,7 @@ export function watchResetForTest(since = 0): void {
   shellAsked = {}
   shellOwner = {}
   autoTasks = []
+  longAsked = {}
   walled = {}
   alertsGiven = []
   ticking = false

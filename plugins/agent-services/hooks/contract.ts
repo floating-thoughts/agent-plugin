@@ -5,7 +5,7 @@ export type ToolSpec = {
   input_schema: Record<string, unknown>
 }
 
-export const CONTRACT_SHA256 = "56d9cec176286747ce0af20b766f12c5fba56e023d5d1c7402e32ab243a52183"
+export const CONTRACT_SHA256 = "f5ef349b028be8d043f95d18e83eded6c39c85f89a046c4acb299aafef7d3943"
 
 export const API = "svc/1" as const
 export const PREFIX = "/svc/v1" as const
@@ -341,6 +341,12 @@ export const CONTRACT = {
    "type": "string",
    "maxLength": 21,
    "pattern": "^wake_[0-9a-f]{16}$"
+  },
+  "GoalPushSession": {
+   "type": "string",
+   "minLength": 1,
+   "maxLength": 128,
+   "pattern": "^[0-9A-Za-z._:-]{1,128}$"
   },
   "GoalPushText": {
    "type": "string",
@@ -4402,6 +4408,9 @@ export const CONTRACT = {
    "request": {
     "type": "object",
     "properties": {
+     "session": {
+      "$ref": "#/definitions/GoalPushSession"
+     },
      "project": {
       "$ref": "#/definitions/GoalPushPath"
      },
@@ -4417,6 +4426,7 @@ export const CONTRACT = {
      }
     },
     "required": [
+     "session",
      "project",
      "goal",
      "done_criteria"
@@ -4451,14 +4461,13 @@ export const CONTRACT = {
    "request": {
     "type": "object",
     "properties": {
-     "root": {
-      "$ref": "#/definitions/GoalPushPath"
-     },
-     "cwd": {
-      "$ref": "#/definitions/GoalPushPath"
+     "session": {
+      "$ref": "#/definitions/GoalPushSession"
      }
     },
-    "required": [],
+    "required": [
+     "session"
+    ],
     "additionalProperties": false
    },
    "responses": {
@@ -4538,11 +4547,15 @@ export const CONTRACT = {
    "request": {
     "type": "object",
     "properties": {
+     "session": {
+      "$ref": "#/definitions/GoalPushSession"
+     },
      "claim_id": {
       "$ref": "#/definitions/GoalPushClaim"
      }
     },
     "required": [
+     "session",
      "claim_id"
     ],
     "additionalProperties": false
@@ -4584,6 +4597,9 @@ export const CONTRACT = {
    "request": {
     "type": "object",
     "properties": {
+     "session": {
+      "$ref": "#/definitions/GoalPushSession"
+     },
      "progress": {
       "$ref": "#/definitions/GoalPushText"
      },
@@ -4594,7 +4610,9 @@ export const CONTRACT = {
       "$ref": "#/definitions/GoalPushText"
      }
     },
-    "required": [],
+    "required": [
+     "session"
+    ],
     "additionalProperties": false
    },
    "responses": {
@@ -4628,12 +4646,16 @@ export const CONTRACT = {
    "request": {
     "type": "object",
     "properties": {
+     "session": {
+      "$ref": "#/definitions/GoalPushSession"
+     },
      "typed": {
       "type": "boolean",
       "const": true
      }
     },
     "required": [
+     "session",
      "typed"
     ],
     "additionalProperties": false
