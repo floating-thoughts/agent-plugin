@@ -1,4 +1,4 @@
-import { COUNTER_PREFIX, MAX_COMPACT_ROWS, MAX_INDEX_ROWS, MAX_ROUTE_ROWS, MAX_STEP_MODELS, MAX_STEPS, readDay } from './counters'
+import { COUNTER_PREFIX, MAX_COMPACT_ROWS, MAX_INDEX_ROWS, MAX_ROUTE_ROWS, MAX_STEP_MODELS, MAX_STEPS, readDay, storeKeys } from './counters'
 import type { DayCounters } from './counters'
 import type { KV } from './engine_types'
 import { isDay } from './metrics'
@@ -77,7 +77,7 @@ export function countsOf(dc: DayCounters): Record<string, number> {
 export async function counterDays(store: KV): Promise<string[]> {
   let keys: string[] = []
   try {
-    keys = await store.keys()
+    keys = await storeKeys(store)
   } catch {
     return []
   }

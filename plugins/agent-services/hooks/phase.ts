@@ -13,6 +13,7 @@ import { ADVICE_LABEL } from './delegate'
 import { SOURCE_NOTE } from './guard'
 import { failureHintIndex } from './failure_hint'
 import { equivalentOf, parseTaskState } from './task_state'
+import { overrideLets } from './override'
 export { methodsStart } from './methods'
 
 export const STATE_FILE = 'agent-state.md'
@@ -135,6 +136,18 @@ export type GateDeps = {
   places?: () => Promise<GatePlaces | null>
 }
 
+export async function ownPlanRecorded(cwd: string, read: Read, places: GatePlaces | null = null): Promise<boolean> {
+  for (let dir = trimDir(cwd), i = 0; dir && i < 8; i++) {
+    const raw = notProject(dir, places) ? null : await read(`${dir}/.agent/task-state.json`)
+    const ts = raw ? parseTaskState(raw) : null
+    if (ts && 'state' in ts && equivalentOf(ts.state, 'plan')) return true
+    const up = dir.replace(/\/[^/]*$/, '')
+    if (!up || up === dir || !up.includes('/')) break
+    dir = up
+  }
+  return false
+}
+
 type Check = { why: string | null; small: number | null; where?: string }
 
 async function gateCheck(tool: unknown, input: Obj, d: GateDeps): Promise<Check> {
@@ -168,14 +181,7 @@ async function gateCheck(tool: unknown, input: Obj, d: GateDeps): Promise<Check>
     }
     if (notProject(cwd, places)) return none
     if (isStatePath(target, cwd)) return none
-    for (let dir = cwd, i = 0; dir && i < 8; i++) {
-      const raw = notProject(dir, places) ? null : await d.read(`${dir}/.agent/task-state.json`)
-      const ts = raw ? parseTaskState(raw) : null
-      if (ts && 'state' in ts && equivalentOf(ts.state, 'plan')) return none
-      const up = dir.replace(/\/[^/]*$/, '')
-      if (!up || up === dir || !up.includes('/')) break
-      dir = up
-    }
+    if (await ownPlanRecorded(cwd, d.read, places)) return none
     const full = typeof target === 'string'
       ? normpath(isAbsPath(normPath(target)) ? normPath(target) : `${cwd}/${normPath(target)}`) : null
     if (full !== null && !`${full.toLowerCase()}/`.startsWith(`${normpath(cwd).toLowerCase()}/`)) return none
@@ -252,6 +258,10 @@ export function planModeSeen(e: unknown): void {
       if (f) planFile = f
       return
     }
+    if (e.type === 'plan_mode_exit') {
+      if (!e.agentId) planMode = null
+      return
+    }
     if (typeof e.permissionMode !== 'string' || !e.permissionMode || e.parentAgentId || e.agentId) return
     planMode = e.permissionMode === 'plan' ? 'plan' : null
   } catch {
@@ -294,6 +304,7 @@ export async function holdWrite(rt: Promise<Runtime>, tool: unknown, input: Obj,
   }
   if (agent || typeof tool !== 'string' || !WRITE_TOOLS.includes(tool)) return null
   if (planMode) return null
+  if (overrideLets(false)) return null
   try {
     const r = await rt
     if (!r || !canAsk()) return null

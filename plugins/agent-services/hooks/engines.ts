@@ -15,8 +15,8 @@ import { budgetAfter, budgetPrompt, budgetTurn, gateRefusal } from './budget'
 import { routeNoteFor } from './flow_state'
 import { resumeNotification, resumeStart } from './resume'
 import { continueVia } from './stall'
-import { nudgeStop } from './checkpoint_nudge'
-import { reportHasOpen, reportPrompt, reportStop, turnTexts } from './failure_report'
+import { nudgeStop, nudgeUngiven } from './checkpoint_nudge'
+import { reportHasOpen, reportPrompt, reportStop, reportUngiven, turnTexts } from './failure_report'
 import { recentRows } from './session_rows'
 import { installCacheBreak } from './cache_break'
 export { cacheStep, cacheStepStart, cacheTurnEnd } from './cache_break'
@@ -28,7 +28,7 @@ import { engineStore } from './store'
 import { evidenceRun } from './evidence'
 import { registerUndo, undoTool } from './snapshot'
 import { receiptHeld } from './receipt'
-import { overrideActive, overrideTool, registerOverride } from './override'
+import { overrideActive, overrideLets, overrideTool, registerOverride } from './override'
 import { ownershipContext, ownershipPrompt } from './ownership'
 import { registerTools } from './tools'
 
@@ -122,6 +122,12 @@ export async function spawnDenied($: EngineInterface, e: Obj, reason: string, ru
   return { deny: await gateRefusal($, e, rule, reason, { rt: rt as any, spawn: true }) }
 }
 
+export async function letThrough($: EngineInterface, e: Obj, reason: string, rule: string, rt?: Ready, o: { spawn?: boolean; safety?: boolean } = {}): Promise<boolean> {
+  if (!overrideLets(o.safety === true)) return false
+  await gateRefusal($, e, rule, reason, { rt: rt as any, spawn: o.spawn === true, kind: 'grant' })
+  return true
+}
+
 export function noiseGate(blocks: readonly unknown[], subagent: boolean): unknown[] {
   if (subagent) return [...blocks]
   const others: unknown[] = []
@@ -204,7 +210,7 @@ export async function appendRow($: EngineInterface, e: Obj, rt?: Ready): Promise
     await rulesLive()
     const c = e?.message?.content
     const text = typeof c === 'string' ? c : Array.isArray(c) ? c.map((b: Obj) => (b?.type === 'text' && typeof b.text === 'string' ? b.text : '')).join('\n') : ''
-    if (!e?.agentId && e?.door !== 'prompt' && text.includes('<task-notification>')) await jobsNoticeSeen($, text, rt)
+    if (!e?.agentId && e?.door !== 'prompt' && e?.message?.type !== 'assistant' && text.includes('<task-notification>')) await jobsNoticeSeen($, text, rt)
     return vaultAppend($, e) ?? e
   } catch {
     return e
@@ -221,7 +227,10 @@ export async function stopCheck($: EngineInterface, e: Obj, next: Next): Promise
     let left = 0
     const block = done?.block === undefined ? reportStop('', last, turnTexts(recent, last), n => { left = n }) : null
     if (!block) return nudgeHeld($, e, out)
-    if (!(await continueVia($, 'report', 'stop')).ok) return done
+    if (!(await continueVia($, 'report', 'stop')).ok) {
+      reportUngiven()
+      return done
+    }
     if (left && !overrideActive()) receiptHeld('failures', left)
     return { ...done, block }
   }
@@ -232,7 +241,9 @@ async function nudgeHeld($: EngineInterface, e: Obj, out: Obj): Promise<Obj> {
   if (e?.agent_id || out?.block !== undefined) return out
   const hold = nudgeStop(e?.last_assistant_message, Date.now())
   if (!hold) return out
-  return (await continueVia($, 'checkpoint_hold', 'stop')).ok ? { ...out, block: hold } : out
+  if ((await continueVia($, 'checkpoint_hold', 'stop')).ok) return { ...out, block: hold }
+  nudgeUngiven()
+  return out
 }
 
 export async function mailGate(e: Obj): Promise<string | null> {

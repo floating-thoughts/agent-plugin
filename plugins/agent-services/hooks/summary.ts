@@ -14,7 +14,7 @@ export function tier(model: unknown): number | null {
   return i >= 0 ? i : null
 }
 
-export function cheaper(routed: unknown, _requested?: unknown, _mainModel?: unknown): boolean {
+export function cheaper(routed: unknown): boolean {
   const n = tier(routed)
   return n !== null && n < TIERS.indexOf('opus')
 }
@@ -30,28 +30,35 @@ export function summaryLine(subagents: number, compactions: number, blocked: num
   return parts.length ? PREFIX + parts.join(', ') : null
 }
 
-export class SessionSummary {
-  private readonly table = new Map<string, [number, number, number]>()
+let risky = 0
 
-  private bump(sid: string, i: 0 | 1 | 2): void {
+export function riskyBlocked(n = 1): void {
+  risky += n
+}
+
+export class SessionSummary {
+  private readonly table = new Map<string, [number, number]>()
+
+  private bump(sid: string, i: 0 | 1): void {
     let c = this.table.get(sid)
-    if (!c) this.table.set(sid, (c = [0, 0, 0]))
+    if (!c) this.table.set(sid, (c = [0, 0]))
     c[i] += 1
   }
 
   counts(sid: string): [number, number, number] {
     const c = this.table.get(sid)
-    return c ? [c[0], c[1], c[2]] : [0, 0, 0]
+    return [c?.[0] ?? 0, c?.[1] ?? 0, risky]
   }
 
   drop(sid: string): void {
     this.table.delete(sid)
+    risky = 0
   }
 
   take(sid: string): string | null {
-    const c = this.table.get(sid)
-    this.table.delete(sid)
-    return c ? summaryLine(c[0], c[1], c[2]) : null
+    const c = this.counts(sid)
+    this.drop(sid)
+    return summaryLine(...c)
   }
 
   observe(kind: string, event: Out, out: Out, mainModel: unknown = null): void {
@@ -62,8 +69,6 @@ export class SessionSummary {
       if (cheaper(s.model, event.model, mainModel)) this.bump(sid, 0)
     } else if (kind === 'compaction' && (event.agent ?? null) === null && event.done === true && event.trigger !== 'precompute') {
       this.bump(sid, 1)
-    } else if (kind === 'command_guard' && action === 'deny') {
-      this.bump(sid, 2)
     }
   }
 

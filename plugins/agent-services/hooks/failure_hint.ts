@@ -1,5 +1,5 @@
 import type { EngineInterface } from 'claude-code'
-import { reportToolEnd } from './failure_report'
+import { refusedCall, reportToolEnd } from './failure_report'
 import { redact } from './redact'
 import { relNum, relText } from './reliability'
 import { routingLevel } from './routing_level'
@@ -159,7 +159,7 @@ export async function failureHint($: EngineInterface, e: Obj, done: Obj, rt?: Re
     const note = maybeVague ? diagnoseFor(tool, error) : null
     const withNote = note ? { ...done, context: [...(Array.isArray(done.context) ? done.context : []), note] } : done
     const refused = servedRegex('reliability_b', 'failure_hint.REFUSED_RX')
-    if (!hinted || !error.trim() || !refused || refused.test(error.slice(0, 4000))) return withNote
+    if (!hinted || !error.trim() || !refused || refused.test(error.slice(0, 4000)) || refusedCall(done, error)) return withNote
     let lessons: string | null = null
     try {
       const cwd = String(await $.session.cwd()).replace(/[\\/]+$/, '')

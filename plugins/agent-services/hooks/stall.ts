@@ -107,7 +107,7 @@ export function endKindOf(reason: unknown, ownAbort: boolean): EndKind {
   return 'finished'
 }
 
-export function onTurnEnd(state: unknown, kind: EndKind, _at?: number): ContinueState {
+export function onTurnEnd(state: unknown, kind: EndKind): ContinueState {
   const s = contOf(state)
   return { ...s, lastEnd: kind, aborted: s.aborted || kind === 'aborted' }
 }
@@ -139,7 +139,7 @@ let ownAborts: string[] = []
 
 const clockNow = (): number => Date.now()
 
-export function stallToolEnd(e: Obj, ran: Obj, at?: number): string | null {
+export function stallToolEnd(e: Obj, ran: Obj): string | null {
   try {
     if (!e || !ran || typeof ran !== 'object' || ran.deny !== undefined) return null
     const tool = String(e.tool ?? '')
@@ -158,11 +158,11 @@ export function stallOwnAbort(turnId: unknown): void {
   if (typeof turnId === 'string' && turnId) ownAborts = [...ownAborts.filter((x) => x !== turnId), turnId].slice(-20)
 }
 
-export function stallTurnEnd(e: Obj, at?: number): void {
+export function stallTurnEnd(e: Obj): void {
   try {
     if (!e || e.agentId) return
     const own = typeof e.turnId === 'string' && ownAborts.includes(e.turnId)
-    cont = onTurnEnd(cont, endKindOf(e.reason, own), at ?? clockNow())
+    cont = onTurnEnd(cont, endKindOf(e.reason, own))
   } catch {}
 }
 

@@ -12,7 +12,7 @@ import { SessionSummary } from './summary'
 import type { Clock, GateState, KV, Random, SvcResult, Transport } from './engine_types'
 import { filesAnswer, install, KIT_WAIT_MS, KitFilesError, kitJob, onDisk, type KitFilesOptions, type KitResult, type ServedFile } from './kit_files'
 import { GATE_NOTICES, LOCKED_LINE, PAUSED_LINE as SIGN_IN_LINE, PLAN_NOTICE } from './svc'
-import { checkpointToolName, explicitFor, noteCallBrief, noteCallExplicit, noteCallRoute, noteRouteHint, setTableAsk, userAskedOverride, userAskedReview } from './flow_state'
+import { checkpointToolName, explicitFor, noteCallBrief, noteCallExplicit, noteCallRoute, noteRouteHint, setTableAsk, takePlanDone, userAskedOverride, userAskedReview } from './flow_state'
 import { ADVICE_LABEL, adviceIn, takeTurn } from './delegate'
 import { nudgeShown } from './checkpoint_nudge'
 import { judgeGate, judgePrompt, judgeServer, judgeSignedOut, judgeTurnNow } from './checkpoint_judge'
@@ -26,7 +26,6 @@ export const KINDS = ['session_start', 'dispatch', 'dispatched', 'step', 'step_e
   'prompt', 'compaction', 'clear', 'session_end', 'dashboard_published', 'dashboard_denied']
 export const INJECT_POINTS = ['prompt', 'pre_tool', 'post_tool']
 export const GATE_RETRY_SECONDS = 300
-export const ANSWER_KEYS = ['action', 'reason', 'set', 'context', 'notice', 'fallback'] as const
 export const TOOL_DEADLINE_MS = 8000
 export const HELLO_DEADLINE_MS = 30000
 export const AUTH_FAIL_REASONS = ['login', 'locked', 'paused']
@@ -788,6 +787,7 @@ export class Core {
     const pct = isInt(ct) && isInt(cw) && cw > 0 ? (100 * ct) / cw : 0
     s.turns += 1
     const turn = takeTurn()
+    s.todosDone += takePlanDone()
     const done = s.commits + s.todosDone
     const milestone = done > s.judgeMark
     s.judgeMark = done

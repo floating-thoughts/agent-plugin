@@ -1,6 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 import { readyTogether, STEPS_FILE } from './flow'
 import { ago, fitLines, jobOpen, jobsLive, jobsMarkRead, jobsNotification, jobStepOf, jobText, listJobs, noticesOf, noticeStatus, readJobs, statusWord, JOBS_FILE, type Job } from './jobs'
+import { evidenceNotices } from './evidence'
 import { reportNotices } from './failure_report'
 import { ownershipNote } from './ownership'
 import { readPlan } from './plan_file'
@@ -286,7 +287,8 @@ export async function jobsClaimScope<T>(e: Obj, run: () => Promise<T>): Promise<
 export async function jobsPrompt($: EngineInterface, e: Obj, rt?: Ready): Promise<Obj> {
   try {
     if (isObj(e)) finishedFromNotification(e.text)
-    if (isObj(e) && !e.agentId) reportFailedNotices(e.text)
+    if (isObj(e)) reportFailedNotices(e.text, typeof e.agentId === 'string' ? e.agentId : '')
+    if (isObj(e)) await evidenceNotices($, noticesOf(e.text), rt)
     if (!isObj(e) || !(await jobsLive(rt))) return e
     const text = typeof e.text === 'string' ? e.text : ''
     const notices = e.origin?.kind === 'task-notification' || text.includes('<task-notification>') ? noticesOf(text) : []
@@ -320,13 +322,14 @@ export async function jobsNoticeSeen($: EngineInterface, text: unknown, rt?: Rea
     const notices = noticesOf(text)
     if (!notices.length) return
     reportFailedNotices(text)
+    await evidenceNotices($, notices, rt)
     for (const n of notices) for (const id of [n.id, n.call]) if (id !== null && noticed.size < 500) noticed.add(id)
     await jobsNotification($, text, rt)
   } catch {}
 }
 
-function reportFailedNotices(text: unknown): void {
-  reportNotices(noticesOf(text).filter((n) => noticeStatus(n.status, n.summary) === 'failed'))
+function reportFailedNotices(text: unknown, reader = ''): void {
+  reportNotices(noticesOf(text).filter((n) => /^(?:failed|cancelled)$/.test(noticeStatus(n.status, n.summary) ?? '')), reader)
 }
 
 async function readSteps($: EngineInterface): Promise<string | null> {

@@ -289,8 +289,13 @@ export function renderMarkdown(s: TaskState): string {
   return `${L.join('\n')}\n`
 }
 
-export function resumeNote(s: TaskState, opts: { mdPath: string; since?: string | null }): string {
+const AGENT_LIVE_MS = 24 * 3600_000
+const NEWS_MS = 7 * 24 * 3600_000
+
+export function resumeNote(s: TaskState, opts: { mdPath: string; since?: string | null; now?: number; live?: (task: Task, agent: TaskAgent) => boolean }): string {
   const st = normState(s as Obj)
+  const at = opts.now ?? Date.parse(st.updated)
+  const within = (when: string | null, ms: number): boolean => !(at - Date.parse(when ?? '') > ms)
   const line = (x: string) => `- ${clip(oneLine(x), 200)}`
   const sections: [string, string[]][] = [
     ['Waiting for the user:', [
@@ -298,14 +303,14 @@ export function resumeNote(s: TaskState, opts: { mdPath: string; since?: string 
       ...st.questions.filter((q) => !q.answer).map((q) => line(`${q.id}: ${q.text}`)),
     ]],
     ['Answers that arrived:', st.questions
-      .filter((q) => q.answer && (!opts.since || later(q.answer.at, opts.since)))
+      .filter((q) => q.answer && (opts.since ? later(q.answer.at, opts.since) : within(q.answer.at, NEWS_MS)))
       .sort((x, y) => String(y.answer!.at).localeCompare(String(x.answer!.at))).slice(0, 5)
       .map((q) => line(`${q.id}: ${q.answer!.text} (${q.answer!.via}, ${q.answer!.at})`))],
     ['Next steps:', st.tasks.filter((t) => isOpen(t) && t.status !== 'waiting_user' && t.next).map((t) => line(`${t.id}: ${t.next}`))],
     ['Open placeholders:', st.placeholders.filter((p) => p.status === 'open')
       .map((p) => line(`${p.id} for ${p.question}: ${p.files.map((f) => `${f.path}:${f.line}`).join(', ')} (fake ${p.fake})`))],
-    ['Live agents:', st.tasks.flatMap((t) => t.agents.filter((a) => a.status === 'running').map((a) => line(`${a.id} (${a.type}, ${a.description}) for ${t.id}`)))],
-    ['Last side effects executed:', st.effects.filter((e) => e.state === 'executed')
+    ['Live agents:', st.tasks.flatMap((t) => t.agents.filter((a) => a.status === 'running' && within(a.started ?? t.updated, AGENT_LIVE_MS) && (!opts.live || opts.live(t, a))).map((a) => line(`${a.id} (${a.type}, ${a.description}) for ${t.id}`)))],
+    ['Last side effects executed:', st.effects.filter((e) => e.state === 'executed' && within(e.at, NEWS_MS))
       .sort((x, y) => y.at.localeCompare(x.at)).slice(0, 5).map((e) => line(`${e.key}: ${e.request} (${e.at})`))],
   ]
   if (!sections.some(([, l]) => l.length)) return ''

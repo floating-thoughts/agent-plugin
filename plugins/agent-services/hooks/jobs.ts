@@ -4,7 +4,8 @@ import { CHECK_MAX } from './brief_check'
 import { redact } from './redact'
 import { receiptResolved } from './receipt'
 import { finishedFromList, finishedFromNotification, finishedFromSpawn, isFinished, markFinished, markLive } from './quiet'
-import { jobsDir } from './task_state_io'
+import { HEAL_MS, jobsDir, missWait, pause, readShared, WRITE_TRIES, writeShared } from './task_state_io'
+export { HEAL_MS, missWait, pause, readShared, writeShared } from './task_state_io'
 import { vaultMask } from './vault'
 
 export type JobKind = 'subagent' | 'workflow' | 'shell' | 'session'
@@ -48,7 +49,7 @@ export const JOB_STALE_MS = 24 * 3600_000
 type Obj = Record<string, any>
 type Ready = Promise<unknown> | undefined
 type Ledger = { rev: number; jobs: Job[] }
-type Raw = { kind: 'absent' } | { kind: 'error' } | { kind: 'newer' } | { kind: 'bad'; text: string } | { kind: 'ok'; ledger: Ledger; text: string }
+type Raw = ({ kind: 'absent' } | { kind: 'error' } | { kind: 'newer' } | { kind: 'bad'; text: string } | { kind: 'ok'; ledger: Ledger; text: string }) & { version?: number }
 
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v)
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() !== '' ? v.trim() : null)
@@ -158,22 +159,30 @@ export function parseJobs(text: string): { ledger: Ledger } | { error: 'corrupt'
   }
 }
 
-async function readRaw($: EngineInterface, path: string): Promise<Raw> {
-  let text: string
-  try {
-    text = String(await $.fs.read(path))
-  } catch {
-    let there = false
+export function salvageJobs(text: string): Job[] {
+  if (text.length > JOBS_FILE_MAX) return []
+  let out: Job[] = []
+  for (const m of text.matchAll(/^  \{\r?\n(?:   .*\r?\n)+  \}/gm)) {
     try {
-      there = (await $.fs.exists(path)) === true
+      const j = rowOf(JSON.parse(m[0]))
+      if (j) out = mergeJobs([j], out)
     } catch {}
-    return there ? { kind: 'error' } : { kind: 'absent' }
   }
-  if (text.length > JOBS_FILE_MAX) return { kind: 'bad', text }
-  if (!text.trim()) return { kind: 'absent' }
-  const p = parseJobs(text)
-  if ('ledger' in p) return { kind: 'ok', ledger: p.ledger, text }
-  return p.error === 'newer' ? { kind: 'newer' } : { kind: 'bad', text }
+  return out
+}
+
+async function readRaw($: EngineInterface, path: string, versioned = false): Promise<Raw> {
+  let p: ReturnType<typeof parseJobs> = { error: 'corrupt' }
+  const got = await readShared($, path, (text) => {
+    if (text.length > JOBS_FILE_MAX) return true
+    p = parseJobs(text)
+    return !('error' in p) || p.error === 'newer'
+  }, versioned)
+  if (got.kind !== 'text') return { kind: got.kind, version: got.version }
+  const { text, version } = got
+  if (!got.whole || text.length > JOBS_FILE_MAX) return { kind: 'bad', text, version }
+  const parsed = p as ReturnType<typeof parseJobs>
+  return 'ledger' in parsed ? { kind: 'ok', ledger: parsed.ledger, text, version } : { kind: 'newer', version }
 }
 
 export function capJobs(jobs: readonly Job[]): Job[] {
@@ -319,6 +328,38 @@ export async function getJob($: EngineInterface, id: string): Promise<Job | null
   return (await listJobs($)).find(j => j.id === id) ?? null
 }
 
+let unseen: { path: string; rows: Map<string, Job> } = { path: '', rows: new Map() }
+let healing = false
+
+function lostRows(mine: readonly Job[], theirs: readonly Job[]): Job[] {
+  const at = new Map(theirs.map((j) => [j.id, j]))
+  return mine.filter((m) => {
+    const t = at.get(m.id)
+    return !t || (stampOf(m) !== stampOf(t) && stampOf(newerRow(t, m)) === stampOf(m))
+  })
+}
+
+async function heal($: EngineInterface): Promise<void> {
+  if (healing) return
+  healing = true
+  try {
+    for (let round = 0; round < 20 && unseen.rows.size; round++) {
+      await pause($, HEAL_MS + Math.random() * HEAL_MS)
+      const looked = [...unseen.rows.values()]
+      const raw = await readRaw($, unseen.path)
+      if (raw.kind !== 'ok' && raw.kind !== 'bad') continue
+      const lost = raw.kind === 'ok' ? lostRows(looked, raw.ledger.jobs) : looked
+      const keep = new Set(raw.kind === 'ok' && lost.length ? capJobs(mergeJobs(lost, raw.ledger.jobs)).map((j) => j.id) : lost.map((j) => j.id))
+      const again = lost.filter((j) => keep.has(j.id))
+      for (const j of looked) if (unseen.rows.get(j.id) === j && !again.includes(j)) unseen.rows.delete(j.id)
+      if (again.length) await updateJobs($, (jobs) => mergeJobs(again, jobs))
+    }
+  } catch {
+  } finally {
+    healing = false
+  }
+}
+
 export async function updateJobs($: EngineInterface, mutate: (jobs: Job[], now: number) => Job[] | null): Promise<Job[] | null> {
   try {
     const dir = await jobsDir($)
@@ -327,7 +368,11 @@ export async function updateJobs($: EngineInterface, mutate: (jobs: Job[], now: 
     const now = Number(await $.clock.now())
     const first = await readRaw($, path)
     if (first.kind === 'error' || first.kind === 'newer') return null
-    const base = first.kind === 'ok' ? first.ledger.jobs : []
+    let base = first.kind === 'ok' ? first.ledger.jobs : first.kind === 'bad' ? salvageJobs(first.text) : []
+    if (unseen.path === path && first.kind !== 'absent') {
+      const lost = lostRows([...unseen.rows.values()], base)
+      if (lost.length) base = mergeJobs(lost, base)
+    }
     let seen = first.kind === 'ok' ? first.ledger.rev : 0
     const mutated = mutate(base.map((j) => ({ ...j })), now)
     const settled = settleJobs(mutated ?? base, now, isFinished)
@@ -339,10 +384,10 @@ export async function updateJobs($: EngineInterface, mutate: (jobs: Job[], now: 
     let next = mutated ? settleJobs(stampJobs(base, mutated, now), now, isFinished) : settled
     if (first.kind === 'bad' && !(await setAside($, path, first.text, now))) return null
     let written: Job[] | null = null
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const cur = await readRaw($, path)
+    for (let attempt = 0, misses = 0; attempt < 2 && misses < WRITE_TRIES; attempt++) {
+      const cur = await readRaw($, path, true)
       if (cur.kind === 'newer') return null
-      if (cur.kind === 'error') return written
+      if (cur.kind === 'error') break
       if (cur.kind === 'bad' && (first.kind !== 'bad' || cur.text !== first.text) && !(await setAside($, path, cur.text, now))) return written
       if (cur.kind === 'ok' && cur.ledger.rev !== seen) {
         next = mergeJobs(next, cur.ledger.jobs)
@@ -350,15 +395,24 @@ export async function updateJobs($: EngineInterface, mutate: (jobs: Job[], now: 
       }
       const kept = capJobs(next)
       const text = JSON.stringify({ v: JOBS_VERSION, rev: seen + 1, jobs: kept }, null, 1)
-      await $.fs.write(path, text)
+      if ((await writeShared($, path, text, cur.version)) === 'missed') {
+        await pause($, missWait(misses++))
+        attempt--
+        continue
+      }
       written = kept
       seen += 1
+      if (cur.version !== undefined) break
       const back = await readRaw($, path)
       if (back.kind !== 'ok' || back.text === text) break
       next = mergeJobs(kept, back.ledger.jobs)
       seen = back.ledger.rev
     }
     if (written) remember($, written)
+    if (unseen.path !== path) unseen = { path, rows: new Map() }
+    const was = new Map(base.map((j) => [j.id, JSON.stringify(j)]))
+    for (const j of written ?? next) if (was.get(j.id) !== JSON.stringify(j)) unseen.rows.set(j.id, j)
+    void heal($)
     return written
   } catch {
     return null

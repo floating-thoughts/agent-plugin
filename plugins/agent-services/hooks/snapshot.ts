@@ -211,8 +211,10 @@ async function snaps($: EngineInterface, root: string): Promise<Snap[] | null> {
 }
 
 async function rawEnvironment($: EngineInterface, repo: Repo): Promise<Record<string, string> | null> {
-  const objects = await git($, repo.root, ['rev-parse', '--path-format=absolute', '--git-path', 'objects'])
-  const format = await git($, repo.root, ['rev-parse', '--show-object-format'])
+  const [objects, format] = await Promise.all([
+    git($, repo.root, ['rev-parse', '--path-format=absolute', '--git-path', 'objects']),
+    git($, repo.root, ['rev-parse', '--show-object-format']),
+  ])
   if (!ok(objects) || !ok(format)) return null
   const kind = format.stdout.trim()
   if (kind !== 'sha1' && kind !== 'sha256') return null
@@ -233,7 +235,7 @@ async function rawEnvironment($: EngineInterface, repo: Repo): Promise<Record<st
   return isOid(source) ? { ...env, GIT_ATTR_SOURCE: source } : null
 }
 
-type PathInfo = { kind: 'file' | 'dir' | 'unknown' | 'missing' | 'unsafe'; size?: number }
+type PathInfo = { kind: 'file' | 'dir' | 'unknown' | 'missing' | 'unsafe'; size?: number; mtime?: number; version?: number }
 
 async function pathInfo($: EngineInterface, full: string): Promise<PathInfo> {
   try {
@@ -241,7 +243,8 @@ async function pathInfo($: EngineInterface, full: string): Promise<PathInfo> {
     if (st.isLink || st.isReparsePoint || (Number(st.attributes) & 0x400) || (st.kind && st.kind !== 'file' && st.kind !== 'dir')) {
       return { kind: 'unsafe' }
     }
-    return { kind: st.kind ?? 'unknown', size: typeof st.size === 'number' && Number.isFinite(st.size) ? st.size : undefined }
+    const number = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+    return { kind: st.kind ?? 'unknown', size: number(st.size), mtime: number(st.mtimeMs), version: number(st.version) }
   } catch {
     try {
       if (!await $.fs.exists(full)) return { kind: 'missing' }
@@ -286,10 +289,17 @@ function excludePaths(paths: Iterable<string>): string[] {
   return Array.from(paths, (path) => `--exclude=/${path.replace(/[\\*?[\] ]/g, '\\$&')}`)
 }
 
-async function scanDirectory($: EngineInterface, root: string, dir: string, paths: ReturnType<typeof pathsOf>): Promise<string[] | null> {
+async function sideBySide<T>(items: readonly T[], fn: (item: T) => Promise<unknown>): Promise<void> {
+  for (let i = 0; i < items.length; i += 256) await Promise.all(items.slice(i, i + 256).map(fn))
+}
+
+type Listed = Map<string, Awaited<ReturnType<EngineInterface['fs']['list']>>>
+
+async function scanDirectory($: EngineInterface, root: string, dir: string, paths: ReturnType<typeof pathsOf>, listed?: Listed): Promise<string[] | null> {
   try {
-    const entries = await $.fs.list(dir ? `${root}/${dir}` : root)
+    const entries = listed?.get(dir) ?? await $.fs.list(dir ? `${root}/${dir}` : root)
     if (dir && entries.some((entry) => entry.name.toLowerCase() === '.git')) return null
+    await sideBySide(entries, (entry) => entry.name.toLowerCase() === '.git' ? Promise.resolve() : paths.inspect(dir ? `${dir}/${entry.name}` : entry.name))
     const children: string[] = []
     for (const entry of entries) {
       const name = entry.name.toLowerCase()
@@ -327,26 +337,44 @@ async function untrackedPaths($: EngineInterface, repo: Repo, index: string, pat
   return ok(others) ? others.stdout.split('\u0000').filter((p) => p && !p.endsWith('/') && !isPluginPath(p)) : null
 }
 
-async function capture($: EngineInterface, repo: Repo, include: ReadonlyMap<string, string> = new Map()):
+type Seen = { root: string; head: string | null; mine: string[]; indexed: string; stamp: string | null; tree: string }
+let seen: Seen | null = null
+
+async function stampOf(paths: ReturnType<typeof pathsOf>, names: readonly string[], since: number): Promise<string | null> {
+  const rows: string[] = []
+  for (const name of names) {
+    const { kind, size, mtime, version } = await paths.inspect(name)
+    if (kind === 'unknown' || (kind === 'file' && (size === undefined || mtime === undefined || mtime > since - 2000))) return null
+    rows.push(kind === 'file' ? `${name}\t${size}\t${mtime}\t${version ?? ''}` : `${name}\t${kind}`)
+  }
+  return [...rows, '', ...[...paths.blocked].sort()].join('\u0000')
+}
+
+async function capture($: EngineInterface, repo: Repo, include: ReadonlyMap<string, string> = new Map(), reuse = false):
   Promise<{ tree: string; extra: Set<string> } | { skipped: string }> {
   const index = `${repo.gitDir}/agent-services-snap-${await sessionTag($)}.index`
   if ((await pathInfo($, index)).kind === 'unsafe') return { skipped: 'the temporary index is not a regular path' }
+  const last = seen && seen.root === repo.root && seen.head === repo.head ? seen : null
+  const since = Date.now()
   try {
     const seed = await git($, repo.root, repo.head ? ['read-tree', 'HEAD'] : ['read-tree', '--empty'], { index })
     if (!ok(seed)) return { skipped: 'git could not start the temporary index' }
-    const own = await git($, repo.root, ['ls-files', '-z', '--', '.agent'], { index })
-    if (!ok(own)) return { skipped: 'git could not list the .agent files' }
-    const mine = own.stdout.split('\u0000').filter(isPluginPath)
+    const own = last ? null : await git($, repo.root, ['ls-files', '-z', '--', '.agent'], { index })
+    if (!last && !ok(own)) return { skipped: 'git could not list the .agent files' }
+    const mine = last?.mine ?? own!.stdout.split('\u0000').filter(isPluginPath)
     if (mine.length && !ok(await git($, repo.root, ['update-index', '--force-remove', '-z', '--stdin'], { index, stdin: `${mine.join('\u0000')}\u0000` }))) {
       return { skipped: 'git could not leave out the plugin files' }
     }
-    const indexed = await git($, repo.root, ['ls-files', '--stage', '-z'], { index })
-    if (!ok(indexed)) return { skipped: 'git could not list the tracked files' }
+    const stage = last ? null : await git($, repo.root, ['ls-files', '--stage', '-z'], { index })
+    if (!last && !ok(stage)) return { skipped: 'git could not list the tracked files' }
+    const indexed = last?.indexed ?? stage!.stdout
+    const entries = indexed.split('\u0000').filter(Boolean)
     const paths = pathsOf($, repo.root)
+    await sideBySide(entries, (entry) => paths.inspect(entry.slice(entry.indexOf('\t') + 1)))
     const tracked = new Set<string>()
     const dirs = new Set([''])
     const omitted: string[] = []
-    for (const entry of indexed.stdout.split('\u0000').filter(Boolean)) {
+    for (const entry of entries) {
       const path = entry.slice(entry.indexOf('\t') + 1)
       const info = await paths.inspect(path)
       if (entry.startsWith('160000 ')) paths.blocked.add(path)
@@ -356,10 +384,16 @@ async function capture($: EngineInterface, repo: Repo, include: ReadonlyMap<stri
         for (let at = path.indexOf('/'); at !== -1; at = path.indexOf('/', at + 1)) dirs.add(path.slice(0, at))
       }
     }
+    const listed: Listed = new Map()
+    await sideBySide([...dirs], async (dir) => {
+      const kind = dir ? (await paths.inspect(dir)).kind : 'dir'
+      if (kind !== 'dir' && kind !== 'unknown') return
+      try { listed.set(dir, await $.fs.list(dir ? `${repo.root}/${dir}` : repo.root)) } catch {}
+    })
     for (const dir of dirs) {
       const kind = dir ? (await paths.inspect(dir)).kind : 'dir'
       if (kind !== 'dir' && kind !== 'unknown') continue
-      if (await scanDirectory($, repo.root, dir, paths) !== null) continue
+      if (await scanDirectory($, repo.root, dir, paths, listed) !== null) continue
       if (!dir) return { skipped: 'git ignore rules could not be read safely' }
       paths.blocked.add(dir)
     }
@@ -391,6 +425,8 @@ async function capture($: EngineInterface, repo: Repo, include: ReadonlyMap<stri
       if (total > SNAP_TOTAL_MAX) return { skipped: `the untracked files are larger than ${Math.round(SNAP_TOTAL_MAX / 1048576)} MiB` }
       keep.push(p)
     }
+    const stamp = include.size ? null : await stampOf(paths, [...tracked, ...others], since)
+    if (reuse && stamp !== null && last?.stamp === stamp) return { tree: last.tree, extra }
     const env = await rawEnvironment($, repo)
     if (!env) return { skipped: 'git could not isolate snapshot conversions' }
     if (!ok(await git($, repo.root, ['add', '-u'], { index, env }))) return { skipped: 'git could not add the tracked files' }
@@ -400,7 +436,9 @@ async function capture($: EngineInterface, repo: Repo, include: ReadonlyMap<stri
     }
     const tree = await git($, repo.root, ['write-tree'], { index })
     const sha = tree && ok(tree) ? tree.stdout.trim() : ''
-    return isOid(sha) ? { tree: sha, extra } : { skipped: 'git could not write the tree' }
+    if (!isOid(sha)) return { skipped: 'git could not write the tree' }
+    seen = { root: repo.root, head: repo.head, mine, indexed, stamp, tree: sha }
+    return { tree: sha, extra }
   } finally {
     try {
       const { kind } = await pathInfo($, index)
@@ -424,6 +462,7 @@ export function snapResetForTest(): void {
   lastChanges = -1
   atSpawn = new Map<string, Promise<Taken | null>>()
   dryRun.clear()
+  seen = null
 }
 
 async function takeNow($: EngineInterface, reason: string, agent: string | null, late: () => boolean = () => false, label?: string,
@@ -431,7 +470,7 @@ async function takeNow($: EngineInterface, reason: string, agent: string | null,
   try {
     const repo = await repoOf($)
     if (!repo) return { skipped: 'not in a git repository' }
-    const got = await capture($, repo, include)
+    const got = await capture($, repo, include, reason === 'before-prompt')
     if ('skipped' in got) return got
     const list = (await snaps($, repo.root)) ?? []
     const newest = list[list.length - 1]
@@ -444,7 +483,10 @@ async function takeNow($: EngineInterface, reason: string, agent: string | null,
     const footer = omitted.length ? `\nomitted-files: ${JSON.stringify(omitted)}` : ''
     const commit = await git($, repo.root, ['commit-tree', got.tree, ...(repo.head ? ['-p', repo.head] : []), '-F', '-'], { stdin: `${msg}${footer}\n` })
     const sha = commit && ok(commit) ? commit.stdout.trim() : ''
-    if (!isOid(sha)) return { skipped: 'git could not write the snapshot commit' }
+    if (!isOid(sha)) {
+      seen = null
+      return { skipped: 'git could not write the snapshot commit' }
+    }
     const ref = `${SNAP_REF_PREFIX}${id}`
     if (!ok(await git($, repo.root, ['update-ref', '--stdin'], { stdin: `create ${ref} ${sha}\n` }))) return { skipped: 'git could not store the snapshot ref' }
     const drop = pruneList([...list, { id, ref, commit: sha, tree: got.tree }], id)

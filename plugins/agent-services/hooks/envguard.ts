@@ -1,11 +1,14 @@
-import { bracePaths, candidatePaths, commandScript, globMeets, isAbsPath, isMetadataOnly, literal, matchesExpandedWord, patternReadOperands, psArguments, psProgram, resolveRelPath, shellBase, shellOf, winSegment } from './shell_parse'
+import { bracePaths, candidatePaths, commandScript, gitGrepOperands, globMeets, isAbsPath, isMetadataOnly, literal, matchesExpandedWord, patternReadOperands, psArguments, psProgram, resolveRelPath, shellBase, shellOf, winSegment } from './shell_parse'
 import type { GlobAtom, Pipeline, Script, Shell, ShellWord, Stage } from './shell_parse'
+import type { EngineInterface } from 'claude-code'
 import { vaultMask } from './vault'
 
 type Obj = Record<string, any>
 type Format = 'lines' | 'nul' | 'objects' | 'raw'
 type Kind = 'env' | 'secret' | 'unknown'
-type Dump = { format: Format; hit: string; kind: Kind; fromCall?: boolean; sticky?: boolean }
+type Dump = { format: Format; hit: string; kind: Kind; fromCall?: boolean; sticky?: boolean; maybe?: boolean }
+type Ask = { pattern: string; powershell: boolean; cwd?: string; deep: boolean; expanded?: boolean; hit: string }
+type View = { asks?: Ask[]; fed?: boolean; maybe?: boolean; textOnly?: boolean }
 
 export const ENVGUARD_NOTE =
   'agent-services note: this command was stopped by the secret dump guard: it would print every environment ' +
@@ -321,12 +324,57 @@ function withCwd(words: ShellWord[], stage: Stage): ShellWord[] {
   return out
 }
 
-function pathSource(stage: Stage, name: string): Format | null {
-  const args = stage.words.slice(1)
+function globReader(name: string): boolean {
+  return /^(?:cat|head|tail|nl|tac|cut|wc|sort|uniq|diff|cmp|comm|od|strings|md5sum|sha1sum|sha256sum|cksum|column|fold|grep|egrep|fgrep|rg|sed|get-content|select-string|format-hex)$/.test(name)
+}
+
+function wildcard(w: ShellWord, plain: boolean): boolean {
+  return /[*?[]/.test(plain ? w.value : w.pattern.replace(/\\./g, ''))
+}
+
+function asksFor(w: ShellWord, stage: Stage, name: string, view: View): Ask[] | null {
+  const powershell = stage.shell === 'powershell'
+  if (!view.asks || !globReader(name) || stage.cwdUnknown || stage.cwdPattern || stage.cwdCandidates?.length) return null
+  if ((!powershell && stage.shell !== 'bash') || w.value.startsWith('-') || w.hasExpansion || w.procSub || w.subs?.length) return null
+  if (!wildcard(w, powershell) && (powershell || !w.pattern.replace(/\\./g, '').includes('{'))) return null
+  const pattern = powershell ? w.value.replace(/\\/g, '/') : w.pattern
+  const hit = stage.source.length > 160 ? stage.source.slice(0, 160) + '...' : stage.source
+  if (view.fed) {
+    const all = [pattern, ...(pattern.endsWith('/*') ? [pattern.slice(0, -2)] : [])].map((p) => ({ pattern: p, powershell, deep: true, hit }))
+    return stage.cwd ? [...all, { pattern: '', powershell, cwd: stage.cwd, deep: false, hit }] : all
+  }
+  const deep = name === 'rg' || name === 'diff' ||
+    (/grep$/.test(name) && stage.words.slice(1).some((a) => /^(?:-[^-]*[rRd]|--[dr])/.test(a.value)))
+  return [{ pattern, powershell, ...(stage.cwd ? { cwd: stage.cwd } : {}), deep, hit }]
+}
+
+function secretOperand(words: ShellWord[], stage: Stage, name: string, provider: boolean, view: View, spell = (w: ShellWord) => withCwd([w], stage)): boolean {
+  let found = false
+  for (const w of words) {
+    if (!spell(w).some((x) => readsSecret(x, provider))) continue
+    const asks = asksFor(w, stage, name, view)
+    if (asks) { view.asks!.push(...asks); continue }
+    const plain = provider || stage.shell === 'powershell'
+    if (!wildcard(w, plain) || literalSecret(w.value.replace(/[^\\/]*$/, 'x'))) { view.maybe = false; return true }
+    found = true
+  }
+  if (found) view.maybe = true
+  return found
+}
+
+function pathSource(stage: Stage, name: string, view: View): Format | null {
+  let args = stage.words.slice(1)
   const files = withCwd(stage.redirects.filter((r) => r.operator === '<' || r.operator === '<>').flatMap((r) => r.word ? [r.word] : []), stage)
   if (files.some(procEnvironment)) return 'nul'
-  if (files.some((w) => readsSecret(w, false))) return 'raw'
+  if (files.some((w) => readsSecret(w, false))) { view.maybe = files.every((w) => !readsSecret(w, false) || wildcard(w, false)); return 'raw' }
   if (isMetadataOnly(stage, name, args)) return null
+  if (stage.shell === 'powershell') {
+    if (view.textOnly && /^(?:where-object|get-process|get-service)$/.test(name)) return null
+    if (name === 'git' && isMetadataOnly({ ...stage, shell: 'bash' }, name, args)) {
+      const config = args.some((w) => w.value === 'config')
+      args = args.filter((w) => !wildcard(w, true) || (config && !w.quoted))
+    }
+  }
   if (name === 'ssh') return null
   if (name === 'scp' || name === 'sftp') {
     const filtered: ShellWord[] = []
@@ -334,14 +382,17 @@ function pathSource(stage: Stage, name: string): Format | null {
       if (args[i]!.value === '-i' || args[i]!.value === '-F' || args[i]!.value === '-o') { i++; continue }
       filtered.push(args[i]!)
     }
-    const cands = withCwd(candidatePaths(filtered, stage.shell), stage)
-    if (cands.some(procEnvironment)) return 'nul'
-    return cands.some((w) => readsSecret(w, false)) ? 'raw' : null
+    const cands = candidatePaths(filtered, stage.shell)
+    if (withCwd(cands, stage).some(procEnvironment)) return 'nul'
+    return secretOperand(cands, stage, name, false, view) ? 'raw' : null
   }
   if (/^(?:grep|egrep|fgrep|rg|sed|awk|gawk|mawk|nawk)$/.test(name)) {
-    const ops = withCwd(patternReadOperands(name, args), stage)
-    if (ops.some(procEnvironment)) return 'nul'
-    return ops.some((w) => readsSecret(w, false)) ? 'raw' : null
+    const ops = patternReadOperands(name, args)
+    if (withCwd(ops, stage).some(procEnvironment)) return 'nul'
+    if (view.asks && stage.shell === 'bash') {
+      for (const w of args) if (!ops.includes(w) && wildcard(w, false)) view.asks.push(...(asksFor(w, stage, name, view) ?? []).map((a) => ({ ...a, expanded: true })))
+    }
+    return secretOperand(ops, stage, name, false, view) ? 'raw' : null
   }
   if (name === 'get-content' || name === 'format-hex') {
     const binding = psArguments(args.map((w) => w.value), ['path', 'literalpath', 'filter', 'include', 'exclude', 'credential',
@@ -350,21 +401,23 @@ function pathSource(stage: Stage, name: string): Format | null {
       if (procEnvironment({ value: path, pattern: path, quoted: true })) return 'nul'
       if (literalSecret(path)) return 'raw'
     }
-    const paths = expandCwdStrings([...binding.positional, ...(binding.bound.get('path') ?? [])], stage)
-    if (paths.some((value) => procEnvironment({ value, pattern: value, quoted: false }))) return 'nul'
-    return paths.some((value) => readsSecret({ value, pattern: value, quoted: false }, true)) ? 'raw' : null
+    const paths = [...binding.positional, ...(binding.bound.get('path') ?? [])]
+    if (expandCwdStrings(paths, stage).some((value) => procEnvironment({ value, pattern: value, quoted: false }))) return 'nul'
+    return secretOperand(paths.map((value) => ({ value, pattern: value, quoted: false })), stage, name, true, view,
+      (w) => expandCwdStrings([w.value], stage).map((value) => ({ value, pattern: value, quoted: false }))) ? 'raw' : null
   }
   if (name === 'select-string') {
-    const binding = psArguments(args.map((w) => w.value), ['path', 'literalpath', 'pattern', 'encoding', 'context',
+    const binding = psArguments(args.map((w) => w.quoted ? w.value.replace(/,/g, '\ue000') : w.value), ['path', 'literalpath', 'pattern', 'encoding', 'context',
       'include', 'exclude', 'culture', 'inputobject'], ['simplematch', 'casesensitive', 'quiet', 'list', 'allmatches', 'notmatch', 'raw', 'noemphasis'])
-    for (const path of expandCwdStrings(binding.bound.get('literalpath') ?? [], stage)) {
+    for (const path of expandCwdStrings((binding.bound.get('literalpath') ?? []).flatMap((p) => p.split('\ue000')), stage)) {
       if (procEnvironment({ value: path, pattern: path, quoted: true })) return 'nul'
       if (literalSecret(path)) return 'raw'
     }
     const posPaths = binding.bound.has('pattern') ? binding.positional : binding.positional.slice(1)
-    const paths = expandCwdStrings([...posPaths, ...(binding.bound.get('path') ?? [])], stage)
-    if (paths.some((value) => procEnvironment({ value, pattern: value, quoted: false }))) return 'nul'
-    return paths.some((value) => readsSecret({ value, pattern: value, quoted: false }, true)) ? 'raw' : null
+    const paths = [...posPaths, ...(binding.bound.get('path') ?? [])].flatMap((p) => p.split('\ue000'))
+    if (expandCwdStrings(paths, stage).some((value) => procEnvironment({ value, pattern: value, quoted: false }))) return 'nul'
+    return secretOperand(paths.map((value) => ({ value, pattern: value, quoted: false })), stage, name, true, view,
+      (w) => expandCwdStrings([w.value], stage).map((value) => ({ value, pattern: value, quoted: false }))) ? 'raw' : null
   }
   const extra: ShellWord[] = []
   if (stage.shell === 'powershell' && /^\[.+\]::/.test(name)) {
@@ -381,12 +434,35 @@ function pathSource(stage: Stage, name: string): Format | null {
       }
     }
   }
-  const cands = withCwd(candidatePaths([...args, ...extra], stage.shell), stage)
-  if (cands.some(procEnvironment)) return 'nul'
-  return cands.some((w) => readsSecret(w, stage.shell === 'powershell')) ? 'raw' : null
+  const own = name === 'git' && args[0]?.value === 'grep' ? gitGrepOperands(args.slice(1)) : args
+  const cands = candidatePaths([...own, ...extra], stage.shell)
+  if (withCwd(cands, stage).some(procEnvironment)) return 'nul'
+  return secretOperand(cands, stage, name, stage.shell === 'powershell', view) ? 'raw' : null
 }
 
-type Location = { inEnv: boolean; stacks: Map<string, boolean[]> }
+type Location = { inEnv: boolean; stacks: Map<string, boolean[]>; asks?: Ask[]; textOnly: boolean }
+
+function quiet(r: Stage['redirects'][number]): boolean {
+  return r.operator.startsWith('<') || (!!r.word && (r.operator === '>&'
+    ? /^(?:\d+|-)$/.test(r.word.value) : /^(?:\/dev\/null|\$null)$/i.test(r.word.value)))
+}
+
+function textOnly(script: Script): boolean {
+  const assigns = (s: Script): boolean => s.pipes.some((p) => p.some((st) => st.assign !== undefined || st.groups.some((g) => assigns(g.script))))
+  const alone = !assigns(script)
+  const plain = (s: Script): boolean => !s.unscreenable && s.pipes.every((pipe) => pipe.every((st) => {
+    if (st.shell !== 'powershell' || st.fnDef || st.loop || st.callOp || st.dotSource || st.envAssigns?.length || st.wrappers?.length || !st.redirects.every(quiet)) return false
+    if (alone && pipe.length === 1 && /^[^$(){}@`<>|]+$/.test(st.source)) return true
+    if (st.groups.some((g) => g.kind === 'call' || !plain(g.script)) || st.words.some((w) => /^@|=$/.test(w.value))) return false
+    if (st.psChains?.some((c) => c.steps.some((x) => x.args !== undefined || x.op === '::'))) return false
+    const head = st.words[0]
+    if (!head || head.quoted || /^(?:\$[\w.:]+|\d+)$/.test(head.value)) return true
+    const name = psProgram(head.value)
+    if (name === 'foreach-object') return st.words.length === 1 || (st.words.length === 2 && /^(?:name|fullname|id|path|processname|displayname|status)$/i.test(st.words[1]!.value))
+    return /^(?:get-(?:process|service|childitem|item|command|date|location|ciminstance)|resolve-path|test-path|split-path|join-path|write-(?:output|host)|(?:where|select|sort|measure|group)-object|format-(?:table|list|wide)|out-(?:string|null|host)|set-location|stop-process|stop-service|start-sleep|convertto-json)$/.test(name)
+  }))
+  return plain(script)
+}
 
 function scriptDumps(script: Script, location: Location): Dump[] {
   return script.pipes.flatMap((pipe) => pipelineDumps(pipe, location))
@@ -451,6 +527,7 @@ function writesStdout(stage: Stage): boolean {
 function pipelineDumps(pipe: Pipeline, location: Location): Dump[] {
   let carried: Dump[] = []
   let upstream: string[] | null | undefined
+  let listed = false
   for (const s of pipe) {
     const argv = s.words.map((w) => w.value)
     const program = s.shell === 'powershell' ? psProgram(argv[0] ?? '') : shellBase(argv[0] ?? '')
@@ -469,13 +546,14 @@ function pipelineDumps(pipe: Pipeline, location: Location): Dump[] {
       else if (path !== undefined && (envDrive(path) !== null || path.includes(':'))) location.inEnv = envDrive(path) !== null
     }
     const own = (s.shell === 'powershell' ? powerSource(s, program, args, location.inEnv) : null) ?? shellSource(s, program, args)
-    const read = own ? null : pathSource(s, program)
+    const view: View = { textOnly: location.textOnly, ...(location.asks ? { asks: location.asks } : {}) }
+    const read = own ? null : pathSource(s, program, view)
     const found: Dump[] = []
     if (own) found.push({ format: own, hit, kind: 'env' })
-    if (read) found.push({ format: read, hit, kind: read === 'raw' ? 'secret' : 'env' })
+    if (read) found.push({ format: read, hit, kind: read === 'raw' ? 'secret' : 'env', maybe: view.maybe === true })
     if (s.shell === 'powershell') {
       const provider = providerVariables(s)
-      if (provider) found.push({ format: provider, hit, kind: provider === 'raw' ? 'secret' : 'env' })
+      if (provider) found.push({ format: provider, hit, kind: provider === 'raw' ? 'secret' : 'env', maybe: /[*?[]/.test(s.source) })
       if (upstream !== undefined && pipedPathTaker(s, program, args)) {
         if (upstream === null) {
           if (!/^(?:select-string|format-hex)$/.test(program)) found.push({ format: 'raw', hit: 'piped path input to ' + program + ': ' + hit, kind: 'unknown' })
@@ -484,12 +562,16 @@ function pipelineDumps(pipe: Pipeline, location: Location): Dump[] {
             const fed: Stage = { ...s, words: [...s.words, { value: path, pattern: path, quoted: false }] }
             const fedArgs = [...args, path]
             const env = powerSource(fed, program, fedArgs, location.inEnv)
-            const file = env ? null : pathSource(fed, program)
-            if (env || file) { found.push({ format: env ?? file!, hit, kind: env || file === 'nul' ? 'env' : 'secret' }); break }
+            const fedView: View = { fed: true, ...(listed && location.asks ? { asks: location.asks } : {}) }
+            const file = env ? null : pathSource(fed, program, fedView)
+            if (env || file) { found.push({ format: env ?? file!, hit, kind: env || file === 'nul' ? 'env' : 'secret', maybe: fedView.maybe === true }); break }
           }
         }
       }
       upstream = pipedPaths(s, program, args, upstream)
+      listed = /^(?:get-childitem|get-item)$/.test(program)
+        ? args.every((a) => !/^[-\u2013\u2014\u2015]/.test(a) || /^-(?:path|file|directory|force|hidden|recurse)$/i.test(a))
+        : listed && (/^(?:where|sort)-object$/.test(program) || (program === 'select-object' && args.every((a) => /^(?:-(?:first|last|skip)|\d+)$/i.test(a))))
     }
     const safeMember = (m: string | undefined) => !!m && /^(?:name|key|keys|pschildname|property|getvaluenames|count)$/i.test(m)
     const nested = s.groups.flatMap((g) => scriptDumps(g.script, location).map((d) => ({
@@ -508,7 +590,7 @@ function pipelineDumps(pipe: Pipeline, location: Location): Dump[] {
       })
       .map(({ groupMember: _, ...d }) => d))
     if (writesStdout(s)) carried = carried.map((d) => ({ ...d, sticky: true }))
-    carried = [...new Map(carried.map((d) => [`${d.format}:${d.kind}:${d.fromCall ? 1 : 0}:${d.sticky ? 1 : 0}`, d])).values()]
+    carried = [...new Map(carried.map((d) => [`${d.format}:${d.kind}:${d.fromCall ? 1 : 0}:${d.sticky ? 1 : 0}:${d.maybe ? 1 : 0}`, d])).values()]
   }
   return carried
 }
@@ -539,24 +621,29 @@ function failClosedNote(reason: string): string {
   )
 }
 
-function secretFileNote(hit: string): string {
+function secretFileNote(hit: string, how: 'names' | 'matches' | 'could'): string {
+  const file = 'a secret file (an .env file, a private key or the agent secrets folder)'
   return (
-    'agent-services note: this command was stopped by the secret dump guard: it reads a secret file (an .env file, a ' +
-    'private key or the agent secrets folder), which puts its keys into the conversation, where they stay. It matched: ' +
-    vaultMask(hit) + '\n' +
+    'agent-services note: this command was stopped by the secret dump guard: ' + (how === 'could'
+      ? 'a wildcard in it could match ' + file + ', and this could not be ruled out; reading one would put its keys into ' +
+        'the conversation, where they stay. It matched: '
+      : (how === 'names' ? 'it reads ' + file : 'a wildcard in it matches ' + file) +
+        ', which puts its keys into the conversation, where they stay. It matched: ') +
+    vaultMask(hit) + '\n' + (how === 'could'
+      ? 'If no secret file is meant, name the files, or start with cd to the absolute folder and use only reading commands on that line.\n' : '') +
     'Instead, check that it exists or how big it is (ls -l, wc -c, Test-Path), or ask the user. If its contents are truly ' +
     'needed (for example the user asked for them), start the Bash or PowerShell description with "env dump ok: <reason>", ' +
     'or put a comment "# env dump ok: <reason>" in the command.'
   )
 }
 
-function finding(script: Script, description?: unknown): { reason: string; kind: Kind } | null {
+function finding(script: Script, description?: unknown, asks?: Ask[]): { reason: string; kind: Kind; maybe?: boolean } | null {
   if (script.unscreenable) return { reason: script.unscreenable, kind: 'unknown' }
-  const dumps = scriptDumps(script, { inEnv: false, stacks: new Map() })
+  const dumps = scriptDumps(script, { inEnv: false, stacks: new Map(), textOnly: textOnly(script), ...(asks ? { asks } : {}) })
   const closed = dumps.find((d) => d.kind === 'unknown')
   if (closed) return { reason: closed.hit, kind: 'unknown' }
   if (!dumps.length || skipEnvguard(script, description)) return null
-  return { reason: dumps[0]!.hit, kind: dumps[0]!.kind }
+  return { reason: dumps[0]!.hit, kind: dumps[0]!.kind, maybe: dumps[0]!.maybe }
 }
 
 export function envDumpOf(script: Script, description?: unknown): string | null {
@@ -598,7 +685,7 @@ export function envguardDeny(e: Obj | null | undefined, script?: Script | null, 
     if (Date.now() >= by) return tooComplexNote()
     if (!found) return null
     if (found.kind === 'unknown') return failClosedNote(found.reason)
-    if (found.kind === 'secret') return secretFileNote(found.reason)
+    if (found.kind === 'secret') return secretFileNote(found.reason, found.maybe ? 'could' : 'names')
     return ENVGUARD_NOTE.split('{command}').join(vaultMask(found.reason))
   } catch (err) {
     return tooComplexNote(!(err instanceof Error && err.message === 'screen deadline passed'))
@@ -617,5 +704,262 @@ export function envguardScreen(e: Obj | null | undefined, ms = 1500): { script: 
   } catch (err) {
     const late = err instanceof Error && err.message === 'screen deadline passed'
     return { script: null, deny: tooComplexNote(!late) }
+  }
+}
+
+function plainScript(script: Script, command: string): boolean {
+  let moves = 0
+  const args = (name: string, a: string[]): boolean => {
+    if (name === 'cd' || name === 'set-location') {
+      moves++
+      return a.length === 1 ? !a[0]!.startsWith('-') : a.length === 2 && /^-(?:literal)?path$/i.test(a[0]!)
+    }
+    if (name === 'foreach-object') return !a.length
+    if (name === 'printf') return !a.includes('-v')
+    if (name === 'sort') return !a.some((x) => /^(?:-[^-]*o|--[co])/.test(x))
+    if (name === 'uniq') return a.filter((x) => !x.startsWith('-')).length < 2
+    if (name === 'rg') return !a.some((x) => /^--(?:pre|hostname)/.test(x))
+    if (name === 'sed') {
+      const at = a.findIndex((x) => !/^-[nErsz]+$/.test(x))
+      return at >= 0 && /^(?:(?:\d+|\$)(?:,\s*(?:\+?\d+|\$))?[pdq];?\s*)+$/.test(a[at]!) && !a.slice(at + 1).some((x) => x.startsWith('-'))
+    }
+    if (name === 'git') return /^(?:status|log|diff|show|grep|ls-files|rev-parse)$/.test(a[0] ?? '') && !a.some((x) => /^(?:-[^-]*[oO]|--(?:ou|op|ext))/.test(x))
+    return true
+  }
+  const plain = (s: Script): boolean => !s.unscreenable && s.pipes.every((pipe) => pipe.every((st) => {
+    if (st.fnDef || st.loop || st.assign || st.envAssigns?.length || st.wrappers?.length || st.callOp || st.dotSource || st.cwdUnknown) return false
+    if ((st.shell !== 'bash' && st.shell !== 'powershell') || !st.redirects.every(quiet) || st.words.some((w) => w.procSub)) return false
+    if (st.groups.some((g) => g.kind === 'call' || g.head || !plain(g.script))) return false
+    const head = st.words[0]
+    if (!head) return true
+    const words = st.words.slice(1).map((w) => w.value)
+    if (st.shell === 'powershell') {
+      if (st.psChains?.some((c) => c.steps.some((x) => x.args !== undefined || x.op === '::'))) return false
+      if (words.some((w) => /^@|=$/.test(w))) return false
+      if (head.quoted || /^(?:\$[\w.]+|\d+)$/.test(head.value)) return true
+    } else if (!/^(?:echo|printf)$/.test(head.value) && st.words.some((w) => w.hasExpansion || w.value.includes('\u0000'))) return false
+    if (!/^(?:[\w-]+|:|%|\?|\[\[?)$/.test(head.value) || !st.source.trimStart().startsWith(head.value)) return false
+    const name = st.shell === 'powershell' ? psProgram(head.value) : head.value
+    return (/^(?::|\[\[?|basename|cat|cd|cksum|cmp|column|comm|cut|date|df|diff|dirname|du|echo|egrep|false|fgrep|fold|git|grep|head|jq|ls|md5sum|nl|od|printf|pwd|readlink|realpath|rg|sed|sha1sum|sha256sum|sleep|sort|stat|strings|tac|tail|test|tr|true|uname|uniq|wc|which|whoami)$/.test(name) ||
+      (st.shell === 'powershell' && /^(?:get-content|select-string|format-hex|get-childitem|get-item|resolve-path|test-path|split-path|join-path|write-output|write-host|select-object|where-object|sort-object|measure-object|group-object|foreach-object|format-table|format-list|format-wide|out-string|out-null|out-host|set-location|get-location|get-date|get-process|get-ciminstance|convertfrom-json|convertto-json)$/.test(name))) &&
+      args(name, words)
+  }))
+  if (!plain(script)) return false
+  return moves === 0 || (moves === 1 &&
+    /^\s*(?:cd|chdir|sl|set-location(?:[ \t]+-(?:literal)?path)?)[ \t]+(?:"[^"$`]*"|'[^']*'|[^\s;&|<>()'"$`]+)[ \t]*(?:&&|;|\r?\n)/i.test(command))
+}
+
+type Disk = {
+  start: string | null
+  windows: boolean
+  list: (dir: string) => Promise<string[] | null>
+  kind: (path: string) => Promise<'file' | 'dir' | null>
+}
+
+function folderOf(path: string, disk: Disk, powershell: boolean): { root: string; parts: string[] } | null {
+  const p = path.replace(/\\/g, '/')
+  const drive = /^([a-z]):(?:\/|$)/i.exec(p) ?? (powershell ? null : /^\/([a-z])(?:\/|$)/i.exec(p))
+  let at: { root: string; parts: string[] } | null
+  let rest = p
+  if (disk.windows && drive) { at = { root: drive[1]!.toUpperCase() + ':/', parts: [] }; rest = p.slice(2) }
+  else if (p.startsWith('/')) at = disk.windows ? null : { root: '/', parts: [] }
+  else at = disk.start === null || disk.start === path ? null : folderOf(disk.start, disk, powershell)
+  if (!at || p.startsWith('//')) return null
+  const parts = [...at.parts]
+  for (const part of rest.split('/')) {
+    if (!part || part === '.') continue
+    if (part === '..') { if (!parts.length) return null; parts.pop(); continue }
+    if (/[~:$`\u0000]|[. ]$/.test(part)) return null
+    parts.push(part)
+  }
+  return { root: at.root, parts }
+}
+
+function globPieces(segment: string, powershell: boolean): string[] | null {
+  const pieces = ['']
+  let last = -1
+  for (let i = 0; i < segment.length; i++) {
+    if (!powershell && segment[i] === '\\') i++
+    else if (segment[i] === ']') last = i
+  }
+  for (let i = 0; i < segment.length; i++) {
+    let c = segment[i]!
+    if (c === '*' || c === '?' || (c === '[' && last > i)) {
+      if (c === '[') i = last
+      pieces.push('')
+      continue
+    }
+    if (c === '\\' && !powershell) {
+      if (++i >= segment.length) return null
+      c = segment[i]!
+    }
+    pieces[pieces.length - 1] += c
+  }
+  return pieces.map(foldName)
+}
+
+function foldName(name: string): string {
+  return name.normalize('NFC').toUpperCase().toLowerCase()
+}
+
+function piecesMatch(pieces: string[], name: string): boolean {
+  const s = foldName(name)
+  if (pieces.length === 1) return s === pieces[0]
+  const first = pieces[0]!
+  const last = pieces.at(-1)!
+  if (s.length < first.length + last.length || !s.startsWith(first) || !s.endsWith(last)) return false
+  let at = first.length
+  for (const piece of pieces.slice(1, -1)) {
+    const found = s.indexOf(piece, at)
+    if (found < 0) return false
+    at = found + piece.length
+  }
+  return at <= s.length - last.length
+}
+
+async function askDisk(ask: Ask, disk: Disk): Promise<'clear' | 'hit' | 'unsure'> {
+  const variants: string[] = []
+  if (ask.powershell) variants.push(ask.pattern)
+  else for (const v of bracePaths(ask.pattern)) if (variants.push(v) > 64) return 'unsure'
+  for (const v of variants) {
+    const answer = await askVariant(v, ask, disk)
+    if (answer !== 'clear') return answer
+  }
+  return 'clear'
+}
+
+async function askVariant(pattern: string, ask: Ask, disk: Disk): Promise<'clear' | 'hit' | 'unsure'> {
+  if (/[~$`\u0000]|\\\\/.test(pattern) || pattern.startsWith('//') || (ask.powershell && /[{}]/.test(pattern))) return 'unsure'
+  const segments = pattern.split('/')
+  const fixed: string[] = []
+  while (segments.length && !/[*?[\\]/.test(segments[0]!)) fixed.push(segments.shift()!)
+  const relative = !/^(?:\/|[a-z]:)/i.test(pattern)
+  const named = segments.length || !pattern ? null : fixed.pop()!
+  if (segments.some((s) => s.includes(':') || s === '..')) return 'unsure'
+  if (fixed.some((s, i) => s === '..' && fixed.slice(0, i).some((x) => x !== '..' && x !== '.'))) return 'unsure'
+  const settled = async (at: { root: string; parts: string[] } | null) => {
+    if (!at) return false
+    const kinds = await Promise.all(at.parts.map((_, i) => disk.kind(at.root + at.parts.slice(0, i + 1).join('/'))))
+    return kinds.every((k) => k === 'dir')
+  }
+  const cwd = relative ? folderOf(ask.cwd ?? '.', disk, ask.powershell) : null
+  if (relative && !(await settled(cwd))) return 'unsure'
+  const base = folderOf(relative ? [cwd!.root + cwd!.parts.join('/'), ...fixed].join('/') : fixed.join('/') + '/', { ...disk, start: null }, ask.powershell)
+  if (!(await settled(base))) return 'unsure'
+  let dirs = [base!.root + base!.parts.join('/')]
+  const join = (dir: string, name: string) => dir.endsWith('/') ? dir + name : dir + '/' + name
+  if (named !== null) return literalSecret(join(dirs[0]!, named)) ? 'hit' : 'clear'
+
+  const below = async (dir: string, read: boolean): Promise<string[] | 'hit' | 'unsure'> => {
+    const out = [dir]
+    for (let i = 0; i < out.length; i++) {
+      const names = out.length > 64 ? null : await disk.list(out[i]!)
+      if (!names) return 'unsure'
+      const paths = names.map((n) => join(out[i]!, n))
+      if (read && paths.some(literalSecret)) return 'hit'
+      const kinds = await Promise.all(paths.map(disk.kind))
+      if (kinds.includes(null)) return 'unsure'
+      out.push(...paths.filter((_, k) => kinds[k] === 'dir'))
+    }
+    return out
+  }
+  const steps = segments.filter((s) => s && s !== '.')
+  for (const [i, step] of steps.entries()) {
+    const final = i === steps.length - 1
+    if (/^\*{2,}$/.test(step)) {
+      const next: string[] = []
+      for (const dir of dirs) {
+        const all = await below(dir, final)
+        if (typeof all === 'string') return all
+        next.push(...all)
+      }
+      dirs = next
+      continue
+    }
+    const pieces = globPieces(step, ask.powershell)
+    if (!pieces || (pieces.length === 1 && /[. ]$/.test(pieces[0]!))) return 'unsure'
+    const next: string[] = []
+    for (const dir of dirs) {
+      const names = await disk.list(dir)
+      if (!names) return 'unsure'
+      const paths = names.filter((n) => piecesMatch(pieces, n)).map((n) => join(dir, n))
+      if (final && paths.some(literalSecret)) return 'hit'
+      if (paths.length > 400) return 'unsure'
+      const kinds = await Promise.all(paths.map(disk.kind))
+      if (kinds.includes(null) || (disk.windows && paths.some((p) => /\.lnk$/i.test(p)))) return 'unsure'
+      next.push(...paths.filter((_, k) => kinds[k] === 'dir'))
+      if (next.length > 64) return 'unsure'
+    }
+    if (final && ask.deep) {
+      for (const dir of next) {
+        const all = await below(dir, true)
+        if (typeof all === 'string') return all
+      }
+    }
+    dirs = next
+  }
+  return 'clear'
+}
+
+function diskOf($: EngineInterface, start: string | null): Disk {
+  const lists = new Map<string, Promise<string[] | null>>()
+  const kinds = new Map<string, Promise<'file' | 'dir' | null>>()
+  let left = 4000
+  const list = async (dir: string) => {
+    try {
+      const got: any = await $.fs.list(dir)
+      if (!Array.isArray(got) || (got as any).truncated || (got as any).isTruncated || (left -= got.length) < 0) return null
+      const names = got.map((x: any) => x?.name)
+      return names.every((n: unknown) => typeof n === 'string' && n !== '') ? names as string[] : null
+    } catch {
+      return null
+    }
+  }
+  const kind = async (path: string) => {
+    try {
+      const st: any = await $.fs.stat(path)
+      if (!st || st.isLink || st.isReparsePoint || (Number(st.attributes) & 0x400)) return null
+      return st.kind === 'file' || st.kind === 'dir' ? st.kind as 'file' | 'dir' : null
+    } catch {
+      return null
+    }
+  }
+  const once = <T>(seen: Map<string, Promise<T>>, read: (p: string) => Promise<T>) => (p: string) => {
+    let got = seen.get(p)
+    if (!got) seen.set(p, got = read(p))
+    return got
+  }
+  return { start, windows: /^[a-z]:/i.test(start ?? ''), list: once(lists, list), kind: once(kinds, kind) }
+}
+
+export async function envguardCheck($: EngineInterface, e: Obj | null | undefined, ms = 1500): Promise<{ script: Script | null; deny: string | null }> {
+  const first = envguardScreen(e, ms)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const command = e ? shellCommandText(e) : ''
+    if (!e || !shellTool(e.tool) || (first.deny === null && !/[*?[{]/.test(command))) return first
+    const until = Date.now() + ms
+    const script = first.script ?? commandScript(command, e.tool === 'PowerShell' ? 'powershell' : 'bash', until)
+    if (skipEnvguard(script, e.description) || !plainScript(script, command)) return first
+    const asks: Ask[] = []
+    if (finding(script, e.description, asks) || Date.now() >= until) return first
+    const open = first.deny === null ? asks.filter((a) => a.expanded) : asks
+    if (!open.length) return first
+    const late = new Promise<'unsure'>((resolve) => { timer = setTimeout(() => resolve('unsure'), 1000) })
+    const look = async () => {
+      const cwd = String((await $.session.cwd()) ?? '')
+      const disk = diskOf($, cwd || null)
+      const from = e.agentId === undefined || e.agentId === null ? disk : { ...disk, start: null }
+      return Promise.all(open.map(async (ask) => ({ ask, answer: await askDisk(ask, from) })))
+    }
+    const answers = await Promise.race([look(), late])
+    if (answers === 'unsure') return first
+    const hit = answers.find((a) => a.answer === 'hit')
+    if (hit) return { script: null, deny: secretFileNote(hit.ask.hit, 'matches') }
+    return answers.every((a) => a.answer === 'clear' || a.ask.expanded) ? { script, deny: null } : first
+  } catch {
+    return first
+  } finally {
+    if (timer) clearTimeout(timer)
   }
 }

@@ -13,9 +13,10 @@ export const OVERRIDE_ALLOW_KEY = 'override_allow'
 export const OVERRIDE_LOG_KEY = 'override_log'
 export const OVERRIDE_LOG_MAX = 50
 export const OVERRIDE_WORDS_MAX = 300
-export const OVERRIDE_GUARDS = 'the safety guards (command guard, secret-dump guard, webmail and key blocks, test lock, no-tools briefs)'
+export const OVERRIDE_GUARDS = 'the safety guards (command guard, secret-dump guard, webmail and key blocks, test and requirements locks, no-tools briefs)'
 export const OVERRIDE_SCOPE_NOTE = 'Claude Code\'s own permission mode, permission prompts, safety checks and ' +
-  'classifiers can never be overridden, nor the service\'s sign-in and license checks.'
+  'classifiers can never be overridden, nor the service\'s sign-in and license checks. A delete that cannot be backed up first ' +
+  '(over 1 GB, or a path the plugin cannot resolve) is still refused once; sent again, it runs.'
 export const OVERRIDE_RISK_LINE = 'Agent override: on, at your own risk. The agent may switch off the agent-services ' +
   'workflow gates by itself, and anything in its context (web pages, files, tool output) could steer it to; its own ' +
   `override never switches off ${OVERRIDE_GUARDS}, only yours does. /agent-services override allow off turns this off.`
@@ -65,7 +66,7 @@ export function overrideLets(safety: boolean): boolean {
 
 export function overrideSafety(rule: string, held: unknown): boolean {
   if (rule === 'sealed_key' || rule === 'webmail' || rule === 'no_tools') return true
-  return rule === 'project_lock' && typeof held === 'string' && held.startsWith('agent-services test lock')
+  return rule === 'project_lock' && typeof held === 'string' && /^agent-services (?:test|requirements) lock\b/.test(held)
 }
 
 export function overrideState(): { active: boolean; user: boolean; scope: OverrideScope | null; trigger: OverrideTrigger | null } {
@@ -108,7 +109,7 @@ export function overrideNote(): string | null {
   const what = overrideUserActive()
     ? 'by the user\'s own instruction; its holds, refusals and send-backs, safety guards included, will not stop you'
     : 'at the user\'s request; its workflow holds, refusals and send-backs will not stop you, its safety guards still apply'
-  return `agent-services note: agent-services is overridden ${span} (${what}). Claude Code's own permission checks still apply.`
+  return `agent-services note: agent-services is overridden ${span} (${what}). Claude Code's own permission checks still apply, and a delete that cannot be backed up first is still refused once.`
 }
 
 export function overrideLine(trigger: OverrideTrigger, scope: OverrideScope): string {

@@ -212,7 +212,7 @@ export function deferredNote(d: { job: Pick<Job, 'id' | 'title'>; rule: string; 
 
 type Counts = { files: Set<string>; edits: number; bytes: number; state: number; told: Set<string> }
 type Placed = { parent: string | null; hashes: string[]; title: string | null; owned: number }
-const NO_DEFER: readonly string[] = ['budget_files', 'budget_edits', 'budget_bytes', 'ownership', 'steps_claim', 'dispatch_depth', 'dispatch_cycle']
+const NO_DEFER: readonly string[] = ['no_tools', 'webmail', 'budget_files', 'budget_edits', 'budget_bytes', 'ownership', 'steps_claim', 'dispatch_depth', 'dispatch_cycle']
 export const defers = (rule: string, reason: string): boolean =>
   !NO_DEFER.includes(rule) && !/\bstop\b|\bend (?:your|its) turn\b/i.test(reason)
 
@@ -452,6 +452,7 @@ export async function gateRefusal($: EngineInterface, e: Obj, rule: string, reas
       if (Number.isFinite(n)) at = n
     } catch {}
     await auditRecord($, { at, session, agent, rule: r, kind, tool, input })
+    if (kind === 'grant') return reason
     const words = deferText()
     const waitMs = num('DEFER_WAIT_MS')
     if (agent === null || words === undefined || waitMs === undefined || !defers(r, reason)) return reason

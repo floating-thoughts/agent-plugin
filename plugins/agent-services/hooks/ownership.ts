@@ -7,6 +7,7 @@ import { oneLine } from './placeholders'
 import { relNum, relText } from './reliability'
 import { NOTE_PREFIX, SUGGESTION_PREFIX } from './review'
 import { onceKey } from './quiet'
+import { overrideLets } from './override'
 import { signedIn, spellPath } from './subagents'
 import { projectDir } from './task_state_io'
 import { toolInput } from './tools'
@@ -432,7 +433,7 @@ export async function ownershipSpawn($: EngineInterface, e: Obj, next: (e: Obj) 
   } catch {
     plan = null
   }
-  if (plan?.refusal) return { deny: plan.refusal }
+  if (plan?.refusal && !overrideLets(false)) return { deny: plan.refusal }
   const spawned = await next(e)
   if (!plan || !k) return spawned
   try {

@@ -347,28 +347,6 @@ export function verifyBundle(b: Bundle, opts: VerifyOptions = {}): Verdict {
 
 export const verdictWord = (v: Verdict): string => (!v.ok ? 'FAILED' : (v.gaps ?? []).length ? 'INCOMPLETE' : 'verified')
 
-export async function compareBatches(b: Bundle, identity: string): Promise<string[]> {
-  const out: string[] = []
-  for (const c of Array.isArray(b?.checkpoints) ? b.checkpoints : []) {
-    const where = `checkpoint ${c?.seg} ${c?.seq_from}-${c?.seq_to}`
-    const bytes = batchBytes(c?.batch, b.batches?.[c?.batch])
-    if (!bytes) {
-      out.push(`${where}: batch is missing`)
-      continue
-    }
-    try {
-      const opened = await openObject(bytes, { identity, org: b.org })
-      const got = parseBatch(opened.plain)
-      const seg = Array.isArray(b.entries?.[c.seg]) ? b.entries[c.seg] : []
-      const want = seg.filter((e) => e.seq >= c.seq_from && e.seq <= c.seq_to)
-      if (canonical(got) !== canonical(want)) out.push(`${where}: entries differ from the sealed batch`)
-    } catch {
-      out.push(`${where}: batch does not open with this identity`)
-    }
-  }
-  return out
-}
-
 
 export type ExportGap = { batch: string; reason: string }
 

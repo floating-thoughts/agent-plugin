@@ -5,6 +5,9 @@ import { markRemoved, removedMarker } from './remove'
 
 export const FLUSH_EVERY_MS = 5000
 export const FILE_CAP_BYTES = 2 * 1048576
+export const PART_BYTES = 262144
+export const SAME_MIN = 4096
+const OPEN_MS = 120000
 export const TEXT_LIMIT = 65536
 export const ROUTE_LIMIT = 120
 export const ERROR_LIMIT = 300
@@ -35,7 +38,7 @@ export type RequestLine = {
 }
 
 type Line = Record<string, unknown>
-type FileBuf = { base: string | null; lines: Line[]; dropped: number }
+type FileBuf = { base: string | null; lines: Line[]; dropped: number; day: string; before: number; written: string | null }
 
 export const isoTime = (ms: number): string => new Date(ms).toISOString()
 
@@ -45,6 +48,9 @@ export function session8(session: string): string {
     .replace(/[^0-9a-f]/g, '')
   return h.length >= 8 ? h.slice(0, 8) : sha256Hex(utf8(String(session ?? ''))).slice(0, 8)
 }
+
+export const partName = (day: string, session: string, n: number): string =>
+  `${day}-${n === 0 ? session : sha256Hex(utf8(`${session}:${n}`)).slice(0, 8)}.jsonl`
 
 const cut = (s: string, n: number): string => (s.length > n ? s.slice(0, n > 0 && /[\uD800-\uDBFF]/.test(s[n - 1]!) ? n - 1 : n) : s)
 const clean = (s: string | null | undefined, n: number): string | null => (s == null ? null : cut(redact(String(s)), n))
@@ -71,6 +77,8 @@ export class Outbox {
   private fs: OutboxFs
   private now: () => number
   private files = new Map<string, FileBuf>()
+  private parts = new Map<string, { n: number; before: number }>()
+  private answers = new Map<string, { ts: string; text: string }>()
   private lastFlush = 0
   private chain: Promise<void> = Promise.resolve()
   private dirty = false
@@ -87,14 +95,17 @@ export class Outbox {
   }
 
   path(ms: number = this.now()): string {
-    return `${this.dir}/${isoTime(ms).slice(0, 10)}-${this.session}.jsonl`
+    const day = isoTime(ms).slice(0, 10)
+    return `${this.dir}/${partName(day, this.session, this.parts.get(day)?.n ?? 0)}`
   }
 
   private add(line: Line): Line {
     if (this.stopped) return line
-    const p = this.path()
+    const ms = this.now()
+    const p = this.path(ms)
+    const day = isoTime(ms).slice(0, 10)
     let f = this.files.get(p)
-    if (!f) this.files.set(p, (f = { base: null, lines: [], dropped: 0 }))
+    if (!f) this.files.set(p, (f = { base: null, lines: [], dropped: 0, day, before: this.parts.get(day)?.before ?? 0, written: null }))
     if (f.dropped > 0) f.dropped++
     else f.lines.push(line)
     this.touch()
@@ -129,6 +140,13 @@ export class Outbox {
   answer(line: RequestLine, status: number | null, responseText: string | null, error: string | null): void {
     line.status = status
     line.response_text = clean(responseText, TEXT_LIMIT)
+    const text = line.response_text
+    if (text !== null && text.length >= SAME_MIN) {
+      const route = `${line.method} ${line.route}`
+      const last = this.answers.get(route)
+      if (last && last.text === text) line.response_text = `(the same ${text.length} characters as the answer logged at ${last.ts})`
+      else this.answers.set(route, { ts: line.ts, text })
+    }
     line.error = clean(error, ERROR_LIMIT)
     this.touch()
   }
@@ -174,6 +192,7 @@ export class Outbox {
     this.stopped = true
     this.dirty = false
     this.files.clear()
+    this.answers.clear()
   }
 
   flush(): Promise<void> {
@@ -201,7 +220,8 @@ export class Outbox {
 
   private async writeFiles(): Promise<void> {
     let skipped = false
-    for (const [p, f] of this.files) {
+    let moved = false
+    for (const [p, f] of [...this.files]) {
       if (f.base === null) {
         try {
           const old = String((await this.fs.read(p)) ?? '')
@@ -216,6 +236,10 @@ export class Outbox {
           f.base = ''
         }
         if (f.base && !f.base.endsWith('\n')) f.base += '\n'
+        if (utf8(f.base).length >= PART_BYTES && this.nextPart(p, f, utf8(f.base).length)) {
+          moved = true
+          continue
+        }
       }
       let text = f.base
       let size = utf8(text).length
@@ -224,7 +248,7 @@ export class Outbox {
       for (const l of f.lines) {
         const s = JSON.stringify(l) + '\n'
         const n = utf8(s).length
-        if (over === 0 && size + n <= FILE_CAP_BYTES - 256) {
+        if (over === 0 && f.before + size + n <= FILE_CAP_BYTES - 256) {
           text += s
           size += n
           keep.push(l)
@@ -236,14 +260,32 @@ export class Outbox {
       }
       if (f.dropped > 0) text += JSON.stringify({ ts: isoTime(this.now()), kind: 'cap', dropped: f.dropped }) + '\n'
       if (this.stopped) return
-      await this.fs.write(p, text)
+      if (text !== f.written) await this.fs.write(p, text)
+      f.written = text
+      if (p === this.path() && size >= PART_BYTES && f.dropped === 0 && f.before + size < FILE_CAP_BYTES - PART_BYTES) {
+        this.parts.set(f.day, { n: (this.parts.get(f.day)?.n ?? 0) + 1, before: f.before + size })
+      }
     }
+    if (moved) return this.writeFiles()
     if (skipped) {
       this.dirty = true
       return
     }
     const cur = this.path()
-    for (const p of [...this.files.keys()]) if (p !== cur) this.files.delete(p)
+    const old = isoTime(this.now() - OPEN_MS)
+    for (const [p, f] of [...this.files]) {
+      if (p !== cur && !f.lines.some((l) => l.status === null && l.error === null && l.preview === false && String(l.ts) > old)) this.files.delete(p)
+    }
+  }
+
+  private nextPart(p: string, f: FileBuf, size: number): boolean {
+    const before = f.before + size
+    if (before >= FILE_CAP_BYTES - PART_BYTES) return false
+    this.parts.set(f.day, { n: (this.parts.get(f.day)?.n ?? 0) + 1, before })
+    this.files.delete(p)
+    const next = `${this.dir}/${partName(f.day, this.session, this.parts.get(f.day)!.n)}`
+    this.files.set(next, { ...f, base: null, before, written: null })
+    return true
   }
 
   private async removedHere(): Promise<boolean> {

@@ -247,6 +247,16 @@ export const HOOKS: readonly HookRow[] = [
     shown: 'The tool call, a dim line after the compaction, and the plugin\'s message with the next step.',
   },
   {
+    event: 'tool.call', matcher: 'tool: mcp__agent-services__task_state', file: 'flow.ts', does: ['context'],
+    what: 'Around a plan entry of the main conversation, reads agent-state.md before and after it, so the suggestions for a new module arrive with the answer; the call itself is unchanged.',
+    shown: 'Nothing.',
+  },
+  {
+    event: 'prompt.attachment', matcher: '', file: 'flow.ts', does: ['count'],
+    what: 'Notes from the kind of attachment whether plan mode was entered or left; its text is not read and is passed on unchanged.',
+    shown: 'Nothing.',
+  },
+  {
     event: 'classic.SessionStart', matcher: '', file: 'register.ts', does: ['context', 'count'],
     what: 'After a compaction or /clear of the main conversation, starts the checkpoint span over (the count of your ' +
       'messages and the start time, in the plugin store under checkpoint_span). After a compaction it reads the ' +
@@ -287,7 +297,7 @@ export const HOOKS: readonly HookRow[] = [
       'export -p, declare -x, Get-ChildItem env:, [Environment]::GetEnvironmentVariables(), reg query of the user or ' +
       'system Environment key without /v, reading .env files, .agent_secrets or a private SSH key, cmdkey /list, also ' +
       'inside ssh, wsl, cmd /c, bash -c and powershell -Command or -EncodedCommand. Reading one named variable and ' +
-      'listing names only pass; a description or a command comment that starts with "env dump ok: <reason>" skips it. ' +
+      'listing names only pass; a wildcard is judged by the files it matches now, in a command that only reads (the folder is listed, no file is opened); a description or a command comment that starts with "env dump ok: <reason>" skips it. ' +
       'It also denies a command that writes, on the same line, a file a later program on that line loads on its own; ' +
       'a command it cannot finish checking (an error, or more than 1.5 s) is denied as too long or complex. ' +
       'Then, with the served rule tables (signed in): a find, grep -r, rg or ls -R, or a PowerShell Get-ChildItem ' +
@@ -372,7 +382,7 @@ export const HOOKS: readonly HookRow[] = [
     what: 'Always on. Before supported Bash or PowerShell deletes and overwrites, it keeps one verified copy per path. ' +
       'Copies go to ~/.agent-services/backups, or to <drive>:/.agent-services-backups when Windows can restrict the ' +
       'backup folder on that drive to the current user. A path over 1 GB triggers a refusal. Repeating the same call ' +
-      'within ten minutes runs it without a copy of the oversized paths. Sends nothing.',
+      'within ten minutes runs it without a copy of the oversized paths. A delete whose path cannot be resolved is refused once in the same way. Sends nothing.',
     shown: 'A note to the model reports backups, unresolved paths, and permanently kept files with secret-like names.',
   },
   {

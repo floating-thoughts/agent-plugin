@@ -1,4 +1,4 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface } from 'claude-code'
 import { TOOLS as CONTRACT_TOOLS } from './contract'
 import { AUTH_FAIL_REASONS, checkArgs, gateNotice, LOCKED_LINE, openAnswer, SIGN_IN_LINE } from './core'
 import type { GateState } from './engine_types'

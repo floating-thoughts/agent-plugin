@@ -3,7 +3,7 @@ import { ensureAgentIgnore } from './agent_files'
 import { checkOf } from './brief_check'
 import { commandsOf, programBase, programWords, shellLine, splitOutsideQuotes } from './cmdguard'
 import { sha256Hex, utf8 } from './e2e'
-import { getJob, listJobs, setJobStatus, type Job } from './jobs'
+import { getJob, HEAL_MS, listJobs, missWait, noticeStatus, pause, readShared, setJobStatus, writeShared, type Job, type JobNotice } from './jobs'
 import { relNum, relText } from './reliability'
 import { signedIn } from './subagents'
 import { jobsDir } from './task_state_io'
@@ -83,6 +83,8 @@ function tick(): number {
 
 type Seen = { check: string | null; acceptance: string[] }
 let briefs = new Map<string, Seen>()
+type Run = { command: string; tool: string; agent: string; at: number; session: string }
+const pending = new Map<string, Run>()
 let seenStore: Store = empty()
 
 
@@ -305,38 +307,119 @@ async function storePath($: EngineInterface, write = false): Promise<string | nu
   return `${root}/${EVIDENCE_FILE}`
 }
 
-async function readAt($: EngineInterface, path: string): Promise<Store> {
+const FILE_MAX = 512 * 1024
+const WRITE_TRIES = 60
+const isStore = (text: string): boolean => {
   try {
-    if (!(await $.fs.exists(path))) return empty()
-    const text = String(await $.fs.read(path))
-    return text.length > 512 * 1024 ? empty() : parseStore(text)
+    const j = JSON.parse(text)
+    return isObj(j) && typeof j.v === 'number'
   } catch {
-    return empty()
+    return false
+  }
+}
+
+export function salvageStore(text: string): Store {
+  const rows = (rx: RegExp): unknown[] => [...new Set([...text.matchAll(rx)].map((m) => m[0]))].flatMap((t) => {
+    try {
+      return [JSON.parse(t)]
+    } catch {
+      return []
+    }
+  })
+  return parseStore(JSON.stringify({ v: 1, receipts: rows(/\{"at":[^{}]*\}/g), edits: rows(/\{"session":[^{}]*\}/g), acceptance: {} }))
+}
+
+type Got = { kind: 'ok' | 'bad' | 'blocked'; store: Store; text: string; version?: number }
+
+async function readAt($: EngineInterface, path: string, versioned = false): Promise<Got> {
+  const got = await readShared($, path, (t) => t.length > FILE_MAX || isStore(t), versioned)
+  const { version } = got
+  if (got.kind === 'error') return { kind: 'blocked', store: empty(), text: '', version }
+  if (got.kind === 'absent') return { kind: 'ok', store: empty(), text: '', version }
+  const { text } = got
+  if (!got.whole || text.length > FILE_MAX) return { kind: 'bad', store: empty(), text, version }
+  return { kind: Number(JSON.parse(text).v) > 1 ? 'blocked' : 'ok', store: parseStore(text), text, version }
+}
+
+let unseen: { path: string; store: Store } = { path: '', store: empty() }
+let healing = false
+const none = (s: Store): boolean => !s.receipts.length && !s.edits.length && !Object.keys(s.acceptance).length
+const receiptKey = (r: Receipt): string => JSON.stringify([r.at, r.end, r.session, r.agent, r.kind, r.program, r.ok, r.hash])
+
+export function addRows(store: Store, add: Store): Store {
+  const have = new Set(store.receipts.map(receiptKey))
+  const receipts = add.receipts.filter((r) => !have.has(receiptKey(r)))
+  const at = new Map(store.edits.map((m) => [JSON.stringify([m.session, m.agent]), m.at]))
+  const edits = add.edits.filter((m) => !((at.get(JSON.stringify([m.session, m.agent])) ?? -Infinity) >= m.at))
+  const moved = new Set(edits.map((m) => JSON.stringify([m.session, m.agent])))
+  const jobs = Object.entries(add.acceptance).filter(([k, v]) => JSON.stringify(store.acceptance[k]) !== JSON.stringify(v))
+  if (!receipts.length && !edits.length && !jobs.length) return store
+  return {
+    v: 1, receipts: [...store.receipts, ...receipts],
+    edits: [...store.edits.filter((m) => !moved.has(JSON.stringify([m.session, m.agent]))), ...edits],
+    acceptance: { ...store.acceptance, ...Object.fromEntries(jobs) },
   }
 }
 
 export async function readEvidence($: EngineInterface): Promise<Store> {
   try {
     const p = await storePath($)
-    return p === null ? empty() : await readAt($, p)
+    if (p === null) return empty()
+    const { store } = await readAt($, p)
+    return unseen.path === p ? addRows(store, unseen.store) : store
   } catch {
     return empty()
   }
 }
 
-function mutate($: EngineInterface, f: (s: Store) => Store | null): Promise<void> {
+function keep($: EngineInterface, add: Store): Promise<void> {
   const run = chain.then(async () => {
     const c = caps()
     if (!c) return
     const p = await storePath($, true)
     if (p === null) return
-    const next = f(await readAt($, p))
-    if (next === null) return
-    const kept: Store = { v: 1, receipts: next.receipts.slice(-c.receipts), edits: next.edits.slice(-c.edits), acceptance: next.acceptance }
-    await $.fs.write(p, JSON.stringify(kept))
+    if (unseen.path !== p) unseen = { path: p, store: empty() }
+    unseen.store = capped(addRows(unseen.store, add), c)
+    let aside: string | null = null
+    for (let tries = 0; tries < WRITE_TRIES; tries++) {
+      const cur = await readAt($, p, true)
+      if (cur.kind === 'blocked') break
+      if (cur.kind === 'bad' && cur.text !== aside) {
+        await $.fs.write(p.replace(/\.json$/, `.bad-${new Date().toISOString().replace(/[-:]/g, '')}.json`), cur.text)
+        aside = cur.text
+      }
+      const next = addRows(cur.kind === 'bad' ? addRows(empty(), salvageStore(cur.text)) : cur.store, unseen.store)
+      if (next === cur.store) {
+        unseen.store = empty()
+        return
+      }
+      if ((await writeShared($, p, JSON.stringify(capped(next, c)), cur.version)) === 'written') break
+      await pause($, missWait(tries))
+    }
+    void heal($)
   }).catch(() => undefined)
   chain = run
   return run
+}
+
+const capped = (s: Store, c: Caps): Store => {
+  const acceptance = { ...s.acceptance }
+  for (const k of Object.keys(acceptance).slice(0, Math.max(0, Object.keys(acceptance).length - c.jobs))) delete acceptance[k]
+  return { v: 1, receipts: s.receipts.slice(-c.receipts), edits: s.edits.slice(-c.edits), acceptance }
+}
+
+async function heal($: EngineInterface): Promise<void> {
+  if (healing) return
+  healing = true
+  try {
+    for (let round = 0; round < 20 && !none(unseen.store); round++) {
+      await pause($, HEAL_MS + Math.random() * HEAL_MS)
+      await keep($, empty())
+    }
+  } catch {
+  } finally {
+    healing = false
+  }
 }
 
 async function sessionOf($: EngineInterface): Promise<string> {
@@ -396,12 +479,7 @@ export async function evidenceSpawn($: EngineInterface, agentId: unknown, prompt
     if (briefs.size >= c.jobs * 5) briefs = new Map<string, Seen>()
     briefs.set(agentId, { check, acceptance: globs })
     if (!globs.length) return
-    await mutate($, (s) => {
-      const acceptance = { ...s.acceptance, [agentId]: globs }
-      const keys = Object.keys(acceptance)
-      for (const k of keys.slice(0, Math.max(0, keys.length - c.jobs))) delete acceptance[k]
-      return { ...s, acceptance }
-    })
+    await keep($, { ...empty(), acceptance: { [agentId]: globs } })
   } catch {}
 }
 
@@ -436,31 +514,56 @@ async function record($: EngineInterface, e: Obj, done: Obj, at: number): Promis
     const file = input.file_path ?? input.notebook_path
     if (done.isError === true || typeof file !== 'string' || EDIT_IGNORE_RX.test(file.replace(/\\/g, '/'))) return
     const session = await sessionOf($)
-    const mark = (s: Store): Store => ({ ...s, edits: [...s.edits.filter((m) => !(m.session === session && m.agent === agent)), { session, agent, at: end }].slice(-c.edits) })
-    seenStore = mark(seenStore)
-    await mutate($, mark)
+    const mark: Store = { ...empty(), edits: [{ session, agent, at: end }] }
+    seenStore = capped(addRows(seenStore, mark), c)
+    await keep($, mark)
     return
   }
   const command = typeof input.command === 'string' ? input.command : ''
-  if (!command.trim() || input.run_in_background === true) return
+  if (!command.trim()) return
   const text = allText(done.result)
-  if (/\b(?:running in (?:the )?background|moved to (?:the )?background|background task id)\b|interrupted by user/i.test(text)) return
-  if (isObj(done.result) && (done.result.interrupted === true || typeof done.result.backgroundTaskId === 'string')) return
+  const task = isObj(done.result) && typeof done.result.backgroundTaskId === 'string' ? done.result.backgroundTaskId : ''
+  if (input.run_in_background === true || task || /\b(?:running in (?:the )?background|moved to (?:the )?background|background task id)\b/i.test(text)) {
+    const id = task || /\bbackground with ID:\s*([\w-]+)/i.exec(text)?.[1]
+    if (!id || done.isError === true) return
+    pending.set(id, { command, tool, agent, at, session: await sessionOf($) })
+    if (pending.size > 100) pending.delete(pending.keys().next().value!)
+    return
+  }
+  if (/interrupted by user/i.test(text) || (isObj(done.result) && done.result.interrupted === true)) return
+  await receive($, { command, tool, agent, at, session: await sessionOf($) }, exitOf(done, text), text, end, c)
+}
+
+async function receive($: EngineInterface, run: Run, exit: number | null, text: string, end: number, c: Caps): Promise<void> {
+  const { command, tool, agent, at, session } = run
   const declared = new Map<string, string[]>()
   for (const [id, b] of briefs) if (b.check) declared.set(id, checkHashes(b.check))
   const extra = [...new Set([...declared.values()].flat())]
   const hits = stagesOf(command, tool, extra)
   if (!hits.length) return
-  const exit = exitOf(done, text)
-  const session = await sessionOf($)
   const rows: Receipt[] = hits.map((h) => ({ at, end, session, agent, kind: h.kind, program: h.program.slice(0, 40), ok: outcomeOf(h, exit, text), hash: h.hash }))
   seenStore = { ...seenStore, receipts: [...seenStore.receipts, ...rows].slice(-c.receipts) }
-  await mutate($, (s) => ({ ...s, receipts: [...s.receipts, ...rows] }))
+  await keep($, { ...empty(), receipts: rows })
   const ran = new Set(rows.filter((r) => r.ok !== null).map((r) => r.hash))
   const ids = [...declared].filter(([, hs]) => hs.some((h) => ran.has(h))).map(([id]) => id)
   if (!ids.length) return
   const ended = (await listJobs($)).filter((j) => ids.includes(j.id) && (j.status === 'done_unverified' || j.status === 'done_verified'))
   for (const j of ended) await settle($, j)
+}
+
+export async function evidenceNotices($: EngineInterface, notices: readonly JobNotice[], rt?: Ready): Promise<void> {
+  try {
+    for (const n of notices) {
+      const run = n.id === null ? undefined : pending.get(n.id)
+      const status = run ? noticeStatus(n.status, n.summary) : null
+      if (!run || status === null) continue
+      pending.delete(n.id!)
+      const c = caps()
+      if (!c || status === 'cancelled' || !(await signedIn(rt))) continue
+      const code = Number(/exit code[:\s]+(-?\d+)/i.exec(n.summary)?.[1] ?? 0)
+      await receive($, run, status === 'failed' && code === 0 ? null : code, '', tick(), c)
+    }
+  } catch {}
 }
 
 export async function evidenceRun($: EngineInterface, e: Obj, run: () => Promise<any>, rt?: Ready): Promise<any> {

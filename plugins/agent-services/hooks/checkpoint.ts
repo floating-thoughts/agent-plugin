@@ -15,7 +15,7 @@ export const CHECKPOINT_DESCRIPTION =
   'comes back as a message. Use it after a finished, verified piece of work or before an unrelated task. Leave ' +
   '`next` out when the work is done or waits for the user. At most once per turn, then end the reply.'
 
-type Mark = { milestone: string; keep: string; next: string }
+type Mark = { milestone: string; keep: string; next: string; compacted?: boolean }
 type Obj = Record<string, unknown>
 
 let marked: Mark | null = null
@@ -25,16 +25,21 @@ let compactRefusals = 0
 
 const str = (v: unknown, n: number): string => (typeof v === 'string' ? [...v.trim()].slice(0, n).join('') : '')
 
-export function otherCheckpoint(names: readonly string[]): string | null {
-  return names.find((n) => /^mcp__.+__checkpoint$/.test(n) && n !== CHECKPOINT_TOOL) ?? null
+export function otherCheckpoint(tools: readonly (string | { name?: unknown; description?: unknown })[]): string | null {
+  for (const t of tools) {
+    const name = String(typeof t === 'string' ? t : t?.name)
+    const about = typeof t === 'string' || typeof t?.description !== 'string' ? '' : t.description.trim()
+    if (/^mcp__.+__checkpoint$/.test(name) && name !== CHECKPOINT_TOOL &&
+      (!about || /\b(?:conversation|context|compact(?:s|ed|ion)?|milestones?)\b/i.test(about))) return name
+  }
+  return null
 }
 
 export async function setupCheckpoint($: EngineInterface): Promise<void> {
-  let names: string[] = []
+  let other: string | null = null
   try {
-    names = (await $.tool.list()).map((t) => String(t.name))
+    other = otherCheckpoint(await $.tool.list())
   } catch {}
-  const other = otherCheckpoint(names)
   if (other) return setCheckpointTool(other)
   try {
     await $.tool.register({
@@ -58,7 +63,7 @@ export async function setupCheckpoint($: EngineInterface): Promise<void> {
 export async function recheckCheckpoint($: EngineInterface): Promise<void> {
   if (checkpointToolName() !== CHECKPOINT_TOOL) return
   try {
-    const other = otherCheckpoint((await $.tool.list()).map((t) => String(t.name)))
+    const other = otherCheckpoint(await $.tool.list())
     if (other) setCheckpointTool(other)
   } catch {}
 }
@@ -100,6 +105,10 @@ export function checkpointPersonPrompt(): void {
   personSpoke = true
 }
 
+export function checkpointCompacted(cleared: boolean): void {
+  if (marked) marked = cleared ? null : { ...marked, compacted: true }
+}
+
 export function checkpointInstructions(m: Mark): string {
   return `${CHECKPOINT_MARK} ${m.milestone}.\nThe summary must keep: ${m.keep || 'the decisions, file paths and open problems so far'}` +
     (m.next ? `\nThe next step after the compaction: ${m.next}` : '')
@@ -122,14 +131,14 @@ async function compactBy($: EngineInterface, instructions: string): Promise<stri
 
 async function compactThenResume($: EngineInterface, m: Mark): Promise<void> {
   let failure: string | null = null
-  try {
+  if (!m.compacted) try {
     failure = await compactBy($, checkpointInstructions(m))
   } catch (err) {
     failure = err instanceof Error ? err.message : String(err)
   }
   compacting = false
   try {
-    $.ui.log(failure === null ? `agent-services checkpoint "${m.milestone}": compacted.` : `agent-services checkpoint "${m.milestone}": not compacted (${failure}).`)
+    if (!m.compacted) $.ui.log(failure === null ? `agent-services checkpoint "${m.milestone}": compacted.` : `agent-services checkpoint "${m.milestone}": not compacted (${failure}).`)
   } catch {}
   if (!m.next || personSpoke) return
   const head = failure === null ? `The conversation was compacted at the checkpoint "${m.milestone}".` : `The checkpoint "${m.milestone}" was not compacted (${failure}).`
