@@ -1,4 +1,5 @@
 import type { EngineInterface } from 'claude-code'
+import { overNext, overOut, overrideActive } from './override'
 import { RX_INPUT_MAX, riskyPattern, rulesLive, rulesTable } from './rules'
 import { keepGoingStop, taskNoteAgain, taskTick } from './task_wire'
 import { resumeSubagentStop } from './resume'
@@ -361,6 +362,7 @@ export function watchDue(at: number, live: string[]): { prompts: string[]; sends
 
 export async function watchTick($: EngineInterface): Promise<void> {
   await rulesLive()
+  if (overrideActive()) return
   if (!table() || (await $.session.surfaces()).length === 0) return
   const at = await $.clock.now()
   const listed = await $.agent.list()
@@ -461,9 +463,9 @@ export function spansOf(value: unknown): [number, number][] {
 export function installWatch(on: any): void {
   on('tool.call', { tool: ['Bash', 'PowerShell', 'Monitor'] }, async ($: EngineInterface, e: Obj, next: any) => watchBash($, e, next))
     .catch(($: EngineInterface, e: Obj, next: any) => next(e))
-  on('classic.Stop', { stop_hook_active: [true, false] }, async ($: EngineInterface, e: Obj, next: any) => watchStop($, e, next))
+  on('classic.Stop', { stop_hook_active: [true, false] }, async ($: EngineInterface, e: Obj, n: any) => { const o = overNext(n); return overOut(await watchStop($, e, o.next), o, e, 'block') })
     .catch(($: EngineInterface, e: Obj, next: any) => next(e))
-  on('classic.SubagentStop', { stop_hook_active: [true, false] }, async ($: EngineInterface, e: Obj, next: any) => watchSubagentStop($, e, next))
+  on('classic.SubagentStop', { stop_hook_active: [true, false] }, async ($: EngineInterface, e: Obj, n: any) => { const o = overNext(n); return overOut(await watchSubagentStop($, e, o.next), o, e, 'block') })
     .catch(($: EngineInterface, e: Obj, next: any) => next(e))
   on('classic.StopFailure', { error: 'rate_limit' }, async ($: EngineInterface, e: Obj, next: any) => watchFailure($, e, next))
     .catch(($: EngineInterface, e: Obj, next: any) => next(e))

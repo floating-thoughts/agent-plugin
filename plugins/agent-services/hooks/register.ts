@@ -18,6 +18,7 @@ import { appendRow, denied, installEngines, mailGate, toolsStart, promptIn, cach
 import { mcpCheckStart, mcpPromptNote } from './mcp_check'
 import { noToolsDeny } from './ownership'
 import { sealedEnd, sealedGate, sealedStart, sealedTurnEnd } from './sealed_wire'
+import { overNext, overOut, overrideLets, overridePrompt, overrideSafety } from './override'
 
 type Ev = Record<string, any>
 type Usage = { input: number; output: number; cache_read: number; cache_write: number }
@@ -236,7 +237,7 @@ export const register: Register = (on) => {
     return out
   }).catch(($, e, next) => next(e))
 
-  on('agent.spawn', async ($, e: Ev, next) => jobsClaimScope(e, async () => { const c = spawnCap(); try { planModeSeen(e)
+  on('agent.spawn', async ($, e: Ev, n) => { const o = overNext(n); const next = o.next; return overOut(await jobsClaimScope(e, async () => { const c = spawnCap(); try { planModeSeen(e)
     const off = await c.stage('routing switch', routingOff($), true); const gate = off ? null : await c.stage('steps gate', spawnGate($, e, ready($)), null) ?? await c.stage('job claim', jobsClaim($, e, ready($)), null) ?? await c.stage('change budget', budgetSpawnCheck($, e, ready($)), null); if (gate) return c.stage('refusal record', spawnDenied($, e, gate, 'steps_gate', ready($)), { deny: gate }); await c.stage('snapshot', snapSpawnStart($, e, ready($)), undefined)
     const call = e.tool_use_id ?? null
     if (off) return spawnRun($, e, e, next, ready($), false, c); const agent = e.parentAgentId ?? null
@@ -259,7 +260,7 @@ export const register: Register = (on) => {
       show($, (await c.stage('dispatched record', send($, 'dispatched', agent, { call, child: spawned.agentId }), null, true))?.notice)
     }
     return spawned
-  } finally { show($, spawnCutLine(c)) } })).catch(($, e, next) => next(e))
+  } finally { show($, spawnCutLine(c)) } }), o, e, 'deny') }).catch(($, e, next) => next(e))
 
   on('turn.step', async function* ($, e: Ev, next) {
     const agent = e.agentId ?? null
@@ -273,14 +274,14 @@ export const register: Register = (on) => {
     return yield* next(e)
   })
 
-  on('tool.call', async ($, e: Ev, next) => {
+  on('tool.call', async ($, e: Ev, n) => { const o = overNext(n); const next = o.next; return overOut(await (async () => {
     let rule = 'sealed_key'; const held = sealedGate(e) ?? ((rule = 'webmail'), await mailGate(e)) ?? ((rule = 'no_tools'), noToolsDeny(e)) ?? ((rule = 'plan_hold'), await holdWrite(ready($), e.tool, toolInput(e), () => $.session.cwd(), e.agentId, () => gatePlaces($))) ?? ((rule = 'project_lock'), await flowLock($, e, ready($))) ?? (await budgetCheck($, e, ready($)))
-    if (held) return (planExit(e, { deny: held }), denied($, e, held, rule, ready($)))
+    if (held && !overrideLets(overrideSafety(rule, held))) return (o.safety = overrideSafety(rule, held), planExit(e, { deny: held }), denied($, e, held, rule, ready($)))
     const fields = { tool: e.tool, input: toolInput(e), call: e.tool_use_id ?? null }
     const agent = e.agentId ?? null
     const a = await send($, 'pre_tool', agent, fields)
     show($, a?.notice)
-    if (a?.action === 'deny') {
+    if (a?.action === 'deny' && !overrideLets(false)) {
       return (planExit(e, { deny: a.reason ?? 'tool check' }), denied($, e, denyReason(a.reason, 'tool check'), 'service_check', ready($)))
     }
     const done: Ev = await toolRun($, e, next, ready($))
@@ -288,7 +289,7 @@ export const register: Register = (on) => {
     await flowAfter($, e, ready($))
     show($, (await send($, 'post_tool', agent, { ...fields, ok: done?.deny === undefined && done?.isError !== true }))?.notice)
     return done
-  }).catch(($, e, next) => next(e))
+  })(), o, e, 'deny') }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e: Ev, next) => {
     const done = await next(e); budgetTurn(e); void snapTurnEnd($, e, ready($)); void sealedTurnEnd($, e); await flowTurnEnd($, e, ready($)); await cacheTurnEnd($, e, ready($))
@@ -324,13 +325,13 @@ export const register: Register = (on) => {
     const a = await send($, 'prompt', e.agentId ?? null, { origin: e.origin?.kind ?? null })
     show($, a?.notice, a?.action === 'inject')
     const blocks = a?.action === 'inject' && a.context && a.context.length ? [a.context.join('\n')] : []
-    blocks.push(...(await pushLessons(ready($), e.agentId, () => $.session.cwd())), ...(await flowPrompt($, e, ready($))), ...(await watchPrompt($, e)), ...mcpPromptNote(e))
+    blocks.push(...(await pushLessons(ready($), e.agentId, () => $.session.cwd())), ...(await flowPrompt($, e, ready($))), ...(await watchPrompt($, e)), ...mcpPromptNote(e), ...(await overridePrompt($, e)))
     const note = !e.agentId && (await ready($)) ? await onboardingNote($) : null
     if (note) blocks.push(note)
     return blocks.length ? next({ ...e, context: [...(e.context ?? []), ...blocks] }) : next(e)
   }).catch(($, e, next) => next(e))
 
-  on('classic.Stop', async ($, e: Ev, next) => stopCheck($, e, next)).catch(($, e, next) => next(e))
+  on('classic.Stop', async ($, e: Ev, n) => { const o = overNext(n); return overOut(await stopCheck($, e, o.next), o, e, 'block') }).catch(($, e, next) => next(e))
   on('classic.SessionStart', async ($, e: Ev, next) => flowSessionStart($, e, next)).catch(($, e, next) => next(e))
   on('session.append', async ($, e: Ev, next) => next(await appendRow($, e, ready($)))).catch(($, e, next) => next(e))
 

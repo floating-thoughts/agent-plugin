@@ -16,7 +16,7 @@ export const AUDIT_WAIT_MS = 1500
 export const AUDIT_GENESIS = '0'.repeat(64)
 export const AUDIT_RULES: readonly string[] = [
   'acceptance_lock', 'brief_contract', 'budget_bytes', 'budget_edits', 'budget_files', 'command_guard',
-  'dispatch_cycle', 'dispatch_depth', 'other', 'ownership', 'plan_hold', 'project_lock',
+  'dispatch_cycle', 'dispatch_depth', 'other', 'override', 'ownership', 'plan_hold', 'project_lock',
   'release_hold', 'service_check', 'steps_claim', 'steps_gate', 'test_lock', 'test_unlock', 'usage_line', 'webmail',
 ]
 

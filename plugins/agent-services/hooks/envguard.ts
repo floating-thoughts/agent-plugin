@@ -4,12 +4,9 @@ import { vaultMask } from './vault'
 type Obj = Record<string, any>
 
 export const ENVGUARD_NOTE =
-  'agent-services note: this command was stopped by the secret dump guard. The guard blocks commands that print ' +
-  'every environment variable or a whole secret store into the transcript (env, printenv, a bare set, export -p, ' +
-  'declare -x, Get-ChildItem env:, [Environment]::GetEnvironmentVariables(), reg query HKCU\\Environment without /v, ' +
-  'reading .env files, ~/.agent_secrets or a private SSH key, cmdkey /list), also inside ssh, wsl, cmd /c, bash -c ' +
-  'or powershell -Command/-EncodedCommand, because one such listing puts every API key and token into the ' +
-  'conversation, where it stays. It matched: {command}\n' +
+  'agent-services note: this command was stopped by the secret dump guard: it would print every environment ' +
+  'variable or a whole secret store, which puts every API key and token into the conversation, where it stays. It ' +
+  'matched: {command}\n' +
   'Instead, read one named variable (echo $HTTP_PROXY, $env:HTTPS_PROXY, printenv HTTP_PROXY, reg query ' +
   'HKCU\\Environment /v HTTP_PROXY) or list names only (env | cut -d= -f1, (Get-ChildItem env:).Name, ' +
   '(Get-Item HKCU:\\Environment).GetValueNames()).\n' +

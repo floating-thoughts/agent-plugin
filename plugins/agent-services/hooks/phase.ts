@@ -11,6 +11,7 @@ import { runLimitsAgain } from './run_limits'
 import { watchAgain } from './watch'
 import { ADVICE_LABEL } from './delegate'
 import { failureHintIndex } from './failure_hint'
+import { equivalentOf, parseTaskState } from './task_state'
 export { methodsStart } from './methods'
 
 export const STATE_FILE = 'agent-state.md'
@@ -166,6 +167,14 @@ async function gateCheck(tool: unknown, input: Obj, d: GateDeps): Promise<Check>
     }
     if (notProject(cwd, places)) return none
     if (isStatePath(target, cwd)) return none
+    for (let dir = cwd, i = 0; dir && i < 8; i++) {
+      const raw = notProject(dir, places) ? null : await d.read(`${dir}/.agent/task-state.json`)
+      const ts = raw ? parseTaskState(raw) : null
+      if (ts && 'state' in ts && equivalentOf(ts.state, 'plan')) return none
+      const up = dir.replace(/\/[^/]*$/, '')
+      if (!up || up === dir || !up.includes('/')) break
+      dir = up
+    }
     const full = typeof target === 'string'
       ? normpath(isAbsPath(normPath(target)) ? normPath(target) : `${cwd}/${normPath(target)}`) : null
     if (full !== null && !`${full.toLowerCase()}/`.startsWith(`${normpath(cwd).toLowerCase()}/`)) return none

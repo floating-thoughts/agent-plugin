@@ -1,4 +1,5 @@
 import type { EngineInterface } from 'claude-code'
+import { overNext, overOut } from './override'
 import { onRulesClear, RX_INPUT_MAX, RX_SOURCE_MAX, rulesLive, rulesTable } from './rules'
 import { vaultMask } from './vault'
 import { auditRecord } from './audit_log'
@@ -184,7 +185,7 @@ async function cmdguardAudit($: EngineInterface, e: Obj): Promise<void> {
 }
 
 export function installCmdguard(on: any): void {
-  on('tool.call', { tool: ['Bash', 'PowerShell'] }, async ($: EngineInterface, e: Obj, next: any) => cmdguardBash($, e, next))
+  on('tool.call', { tool: ['Bash', 'PowerShell'] }, async ($: EngineInterface, e: Obj, n: any) => { const o = overNext(n); return overOut(await cmdguardBash($, e, o.next), o, e, 'deny', true) })
     .catch(($: EngineInterface, e: Obj, next: any) => next(e))
 }
 

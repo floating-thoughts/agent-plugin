@@ -171,9 +171,7 @@ export const NOTICE_TEXT: Record<string, string> = {
   server_unverified:
     "agent-services stopped: an answer was not signed by the server's key, so it was not used (a proxy or a fake " +
     'server may be in the way). It tries again in a few minutes.',
-  clock_skew:
-    "agent-services paused: this computer's clock is more than 5 minutes off, so the server's answers cannot be " +
-    'checked. Set the clock right (turn on automatic time); it tries again in about 30 minutes or once the clock is right.',
+  clock_skew: GATE_NOTICES.clock!,
   endpoint_changed: 'The agent-services address or server keys changed, so this machine was signed out; sign in again.',
   bad_envelope:
     'agent-services stopped sending: the server could not open two requests in a row; it tries again in 10 minutes.',

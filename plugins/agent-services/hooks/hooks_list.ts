@@ -322,6 +322,19 @@ export const HOOKS: readonly HookRow[] = [
     shown: 'Nothing.',
   },
   {
+    event: 'tool.call', matcher: 'tool: mcp__agent-services__override', file: 'engines.ts', does: ['answer', 'file', 'ui'],
+    what: 'Answers the override tool (main conversation only): only while you turned the option "agent override" on ' +
+      '(/agent-services override allow on; off by default) may Claude override the agent-services workflow gates ' +
+      'for the turn or the session itself (never the safety guards, nor Claude Code\'s own checks); off, it is refused. Each start is kept in the plugin store and the ' +
+      'project\'s audit log and shown as one line; nothing is sent.',
+    shown: 'The tool call, its answer and one line naming the trigger.',
+  },
+  {
+    event: 'tool.describe', matcher: 'tool: mcp__agent-services__override', file: 'engines.ts', does: ['answer'],
+    what: 'Keeps the override tool deferred: Claude loads it through tool search when needed.',
+    shown: 'Nothing.',
+  },
+  {
     event: 'turn.start', matcher: '', file: 'engines.ts', does: ['count'],
     what: 'Notes when the main conversation\'s turn started and its id, in memory only, so the watch tick can stop one ' +
       'tool call that runs past the served limit (20 minutes), and starts the watch tick (signed in) if it is not ' +

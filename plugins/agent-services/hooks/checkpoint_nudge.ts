@@ -3,6 +3,10 @@ import { sha256Hex } from './e2e'
 import { checkpointToolName } from './flow_state'
 import { NOTE_LABEL, SUGGESTION_PREFIX } from './review'
 import { servedInt, servedText } from './workflow_table'
+import { equivalentOf } from './task_state'
+import { loadTaskState } from './task_state_io'
+
+let userCheckpoint = false
 
 type Obj = Record<string, any>
 type State = {
@@ -105,7 +109,7 @@ export function nudgeTurnEnd(now: number, contextTokens: number | null): void {
 
 export function nudgeNotes(): string[] {
   const n = st.note
-  if (!n) return []
+  if (!n || userCheckpoint) return []
   st.note = null
   st.shown = null
   nudgeShown(st.why)
@@ -118,7 +122,7 @@ export function nudgeStop(lastMessage: unknown, now: number): string | null {
     spanOver(now)
     return null
   }
-  if (!st.holdDue) return null
+  if (!st.holdDue || userCheckpoint) return null
   const text = servedText('checkpoint', 'hold', { tool: tool(), why: st.why, count: st.ignored, skip: NUDGE_SKIP })
   st.holdDue = false
   st.ignored = 0
@@ -152,6 +156,9 @@ export async function nudgeLoad($: EngineInterface): Promise<void> {
 }
 
 export async function nudgeSave($: EngineInterface): Promise<void> {
+  try {
+    userCheckpoint = !!equivalentOf((await loadTaskState($)).state, 'checkpoint')
+  } catch {}
   try {
     const k = await keyOf($)
     if (!k) return
